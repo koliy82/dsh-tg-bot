@@ -18,6 +18,8 @@ let telegramReply = { ok: true, status: 200, body: JSON.stringify({ ok: true, re
 const updatesQueue = [];
 /** Every sent message gets its own id, so reply bindings stay distinct. */
 let messageSeq = 0;
+/** Forum topics the fake Bot API hands out, one id per createForumTopic. */
+let threadSeq = 0;
 const answerCalls = [];
 const promptCalls = [];
 const liveAgents = new Map([
@@ -36,6 +38,9 @@ globalThis.fetch = async (url, init) => {
     if (target.endsWith("/getUpdates")) {
       if (updatesQueue.length > 0) return new Response(JSON.stringify({ ok: true, result: updatesQueue.shift() }), { status: 200 });
       return new Response(JSON.stringify({ ok: true, result: [{ message: { chat: { id: -1001234567890, title: "Домашний чат" } } }] }), { status: 200 });
+    }
+    if (target.endsWith("/createForumTopic")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_thread_id: ++threadSeq } }), { status: 200 });
     }
     if (target.endsWith("/sendMessage") && telegramReply.ok) {
       return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageSeq } }), { status: 200 });
@@ -611,6 +616,74 @@ const hiddenSend = sent
   .find((body) => String(body.get("text")).includes("ход завершён"));
 check("the toggle drops the agent text", !!hiddenSend && !String(hiddenSend.get("text")).includes("Что сделано:"), String(hiddenSend && hiddenSend.get("text")));
 // The config route restarted the poller; stop it so the process can exit.
+api.stopPolling();
+
+console.log("14. forum supergroup: one agent = one topic");
+sent.length = 0;
+updatesQueue.length = 0;
+promptCalls.length = 0;
+answerCalls.length = 0;
+threadSeq = 0;
+const forumChat = "-1009876543210";
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ forumChatId: forumChat, forumTopics: true, includeDoneText: true }));
+api.stopPolling();
+await tick(80);
+sent.length = 0;
+const forumDone = (sessionId, title) => {
+  handlers.get("session/event")[0]({ id: sessionId, header: { title } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+};
+forumDone("session-forum-1", "Форумный агент 1");
+await tick(250);
+const topicCreates = () => sent.filter((entry) => entry.url.endsWith("/createForumTopic"));
+check("a forum topic is created for the session", topicCreates().length === 1, String(topicCreates().length));
+check("the topic is created in the configured group", topicCreates()[0] && new URLSearchParams(topicCreates()[0].body).get("chat_id") === forumChat, topicCreates()[0] && topicCreates()[0].body);
+const topicSends = () => sent
+  .map((entry) => ({ entry, body: new URLSearchParams(entry.body) }))
+  .filter((item) => item.entry.url.endsWith("/sendMessage") && String(item.body.get("text")).includes("ход завершён"));
+check("the completion goes to the session topic", !!(topicSends()[0] && topicSends()[0].body.get("chat_id") === forumChat && topicSends()[0].body.get("message_thread_id") === "1"), JSON.stringify(topicSends().map((item) => ({ chat: item.body.get("chat_id"), thread: item.body.get("message_thread_id") }))));
+forumDone("session-forum-1", "Форумный агент 1");
+await tick(250);
+check("the same session reuses its topic", topicCreates().length === 1, String(topicCreates().length));
+forumDone("session-forum-2", "Форумный агент 2");
+await tick(250);
+check("another session gets another topic", topicCreates().length === 2, String(topicCreates().length));
+
+console.log("14b. a plain message in the topic continues its session");
+sent.length = 0;
+promptCalls.length = 0;
+updatesQueue.push([{ update_id: 2001, message: { message_id: 8001, text: "продолжай из топика", chat: { id: Number(forumChat) }, from: { is_bot: false }, message_thread_id: 1 } }]);
+await api.pollOnce();
+check("a topic message without a reply continues the session", promptCalls.length === 1 && promptCalls[0].request.sessionId === "session-forum-1", JSON.stringify(promptCalls.map((call) => call.request.sessionId)));
+
+console.log("14c. a question in the topic keeps working buttons");
+sent.length = 0;
+updatesQueue.length = 0;
+const topicQuestion = handlers.get("user-questions/request")[0](
+  {
+    agent: { session: { id: "session-forum-3", header: { title: "Форумный вопрос" } } },
+    questions: [{ id: "q-forum", question: "Продолжать в топике?", options: [{ label: "Да" }, { label: "Нет" }] }],
+    wait: { callId: "call-forum" }
+  },
+  () => new Promise(() => {})
+);
+await tick(250);
+const forumQuestionBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "question").slice(-1)[0];
+check("the question topic is bound", !!(forumQuestionBinding && forumQuestionBinding.threadId === 3), JSON.stringify(forumQuestionBinding));
+updatesQueue.push([{ update_id: 2002, callback_query: { id: "cb-forum", data: `q:${forumQuestionBinding.id}:0`, message: { message_id: forumQuestionBinding.messageId, chat: { id: Number(forumChat) }, message_thread_id: 3 } } }]);
+await api.pollOnce();
+const topicAnswer = await topicQuestion;
+check("a topic button answers the question", topicAnswer.answers[0].id === "q-forum" && topicAnswer.answers[0].selected[0] === "Да", JSON.stringify(topicAnswer));
+
+console.log("14d. chat id detection recognises a forum group");
+updatesQueue.push([{ update_id: 2003, message: { message_id: 8002, text: "/start", chat: { id: Number(forumChat), type: "supergroup", is_forum: true, title: "DSH agents" }, from: { is_bot: false } } }]);
+const detected = await request("POST", "/api/telegram-notify/chat-id");
+check("the forum group is detected", detected.json && detected.json.ok === true && detected.json.forum === true, detected.raw);
+check("the detected group becomes the forum target", api.state.settings.forumChatId === forumChat, String(api.state.settings.forumChatId));
+
+console.log("14e. health exposes the forum state");
+const forumHealth = await request("GET", "/api/telegram-notify/health");
+check("health reports forum mode", forumHealth.json && forumHealth.json.interactive && forumHealth.json.interactive.forum && forumHealth.json.interactive.forum.enabled === true, forumHealth.raw);
+check("health counts topics", forumHealth.json && forumHealth.json.interactive.forum.topics >= 3, forumHealth.raw);
 api.stopPolling();
 
 rmSync(home, { recursive: true, force: true });
