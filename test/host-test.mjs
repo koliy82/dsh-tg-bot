@@ -566,6 +566,53 @@ const statusTwoway = await request("GET", "/api/telegram-notify/status");
 check("status exposes two-way state", statusTwoway.json && statusTwoway.json.interactive && statusTwoway.json.interactive.enabled === true, statusTwoway.raw);
 check("the poller is not reported as running in manual mode", statusTwoway.json && statusTwoway.json.interactive.polling === false, statusTwoway.raw);
 
+console.log("13. completion preview carries what the agent did");
+sent.length = 0;
+promptCalls.length = 0;
+const longAnswer = "Сделано: обновил плагин, добавил кнопки, тесты и документацию.\n\n"
+  + Array.from({ length: 90 }, (_, index) => `Шаг ${index + 1}: подробное описание изменений в файле номер ${index + 1}, чтобы текст точно превысил лимит одного сообщения Telegram.`).join("\n");
+handlers.get("session/event")[0]({ id: "session-preview", header: { title: "Отчёт" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-preview", role: "assistant", content: [{ type: "text", text: longAnswer }] } }
+});
+handlers.get("session/event")[0]({ id: "session-preview", header: { title: "Отчёт" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(400);
+const previewSends = sent
+  .map((entry) => ({ entry, body: new URLSearchParams(entry.body) }))
+  .filter((item) => {
+    if (!item.entry.url.endsWith("/sendMessage")) return false;
+    const text = String(item.body.get("text"));
+    return text.includes("ход завершён") || text.includes("…продолжение");
+  });
+check("long answer is split into several messages", previewSends.length >= 2 && previewSends.length <= 5, String(previewSends.length));
+check("every part stays under the Telegram limit", previewSends.every((item) => String(item.body.get("text")).length <= 4096), JSON.stringify(previewSends.map((item) => String(item.body.get("text")).length)));
+check("the first part says what was done", String(previewSends[0]?.body.get("text")).includes("Что сделано:"), String(previewSends[0]?.body.get("text")).slice(0, 140));
+const previewLast = previewSends.length > 0 ? String(previewSends[previewSends.length - 1].body.get("text")) : "";
+check("the reply hint lives on the last part", previewLast.includes("реплаем"), previewLast.slice(-140));
+const previewBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "done" && binding.sessionId === "session-preview").slice(-1)[0];
+updatesQueue.push([{
+  update_id: 1101,
+  message: { message_id: 7101, text: "продолжай", chat: { id: Number(allowedChatId) }, from: { is_bot: false }, reply_to_message: { message_id: previewBinding.messageId } }
+}]);
+await api.pollOnce();
+check("replying to a preview part continues the session", promptCalls.length === 1 && promptCalls[0].request.sessionId === "session-preview", JSON.stringify(promptCalls.map((call) => call.request.sessionId)));
+
+console.log("13b. the toggle hides the agent text");
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ includeDoneText: false }));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-preview2", header: { title: "Без текста" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-preview2", role: "assistant", content: [{ type: "text", text: "Очень длинный ответ агента." }] } }
+});
+handlers.get("session/event")[0]({ id: "session-preview2", header: { title: "Без текста" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(250);
+const hiddenSend = sent
+  .map((entry) => new URLSearchParams(entry.body))
+  .find((body) => String(body.get("text")).includes("ход завершён"));
+check("the toggle drops the agent text", !!hiddenSend && !String(hiddenSend.get("text")).includes("Что сделано:"), String(hiddenSend && hiddenSend.get("text")));
+// The config route restarted the poller; stop it so the process can exit.
+api.stopPolling();
+
 rmSync(home, { recursive: true, force: true });
 console.log("");
 if (failures.length === 0) {
