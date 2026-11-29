@@ -1,0 +1,391 @@
+// Host-half test harness: drives lib/index.js through a fake cordis context,
+// a fake HTTP request/response pair and a fake Telegram endpoint, then asserts
+// what would have been sent. Run with the bundled Node:
+//   node test/host-test.mjs
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const here = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const home = mkdtempSync(join(tmpdir(), "tg-notify-test-"));
+process.env.DSH_HOME = home;
+
+const sent = [];
+let telegramReply = { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { message_id: 1 } }) };
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const target = String(url);
+  const body = typeof init?.body === "string" ? init.body : String(init?.body ?? "");
+  sent.push({ url: target, method: init?.method ?? "GET", body });
+  if (target.includes("api.telegram.org")) {
+    if (target.endsWith("/getMe")) return new Response(JSON.stringify({ ok: true, result: { username: "test_bot" } }), { status: 200 });
+    if (target.endsWith("/getUpdates")) {
+      return new Response(JSON.stringify({ ok: true, result: [{ message: { chat: { id: -1001234567890, title: "Домашний чат" } } }] }), { status: 200 });
+    }
+    return new Response(typeof telegramReply.body === "string" ? telegramReply.body : "{}", { status: telegramReply.status });
+  }
+  return new Response(JSON.stringify({ ok: true }), { status: 200 });
+};
+void realFetch;
+
+// ─────────────────────────────── fake cordis ctx ────────────────────────────
+const handlers = new Map();
+const routes = [];
+const effects = [];
+let connectionRejection;
+const logs = [];
+/** Session ids whose folded title the fake title service knows. */
+const titles = new Map([["session-20", "Удалённый доступ с телефона к агентам"]]);
+const ctx = {
+  logger: {
+    info: (...args) => logs.push(["info", ...args]),
+    warn: (...args) => logs.push(["warn", ...args])
+  },
+  on(name, handler) {
+    if (!handlers.has(name)) handlers.set(name, []);
+    handlers.get(name).push(handler);
+    return () => {};
+  },
+  effect(fn, label) {
+    effects.push(label);
+    return fn();
+  },
+  get(name) {
+    if (name === "connection") return { requestRejection: () => connectionRejection };
+    // The title service is a log-backed fold; the fake maps only the ids the
+    // tests expect it to know, so the header fallback stays covered elsewhere.
+    if (name === "sessionTitle") {
+      return { get: (session) => (titles.has(String(session?.id)) ? { title: titles.get(String(session.id)) } : undefined) };
+    }
+    return null;
+  },
+  webServer: {
+    register(route) {
+      routes.push(route);
+      return () => {};
+    }
+  }
+};
+
+const module_ = await import(pathToFileURL(join(here, "..", "lib", "index.js")).href);
+const api = module_.apply(ctx);
+const route = routes.find((entry) => entry.path === "/api/telegram-notify");
+const failures = [];
+function check(label, condition, detail) {
+  if (condition) {
+    console.log(`  ok   ${label}`);
+  } else {
+    failures.push(label);
+    console.log(`  FAIL ${label}${detail === undefined ? "" : ` — ${detail}`}`);
+  }
+}
+
+// ───────────────────────────── fake http req/res ────────────────────────────
+function fakeRequest(method, url, body, headers = {}, address = "127.0.0.1") {
+  const request = new EventEmitter();
+  request.method = method;
+  request.url = url;
+  request.headers = { host: "127.0.0.1:19387", ...headers };
+  request.socket = { remoteAddress: address };
+  request.destroy = () => {};
+  // The handler attaches its listeners after a few awaited ticks, so the body
+  // has to arrive on a later macrotask.
+  setTimeout(() => {
+    if (body !== undefined) request.emit("data", Buffer.from(body, "utf8"));
+    request.emit("end");
+  }, 5);
+  return request;
+}
+function fakeResponse() {
+  const response = {
+    status: 0,
+    headers: {},
+    payload: "",
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, headers || {}); },
+    end(text) { this.payload = text == null ? "" : String(text); }
+  };
+  return response;
+}
+async function request(method, url, body, headers) {
+  const response = fakeResponse();
+  await route.handler(fakeRequest(method, url, body, headers), response);
+  let json = null;
+  try { json = JSON.parse(response.payload); } catch {}
+  return { status: response.status, json, raw: response.payload };
+}
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Bot API bodies are form-encoded; assert on the decoded text. */
+function textOf(entry) {
+  if (!entry) return "";
+  if (entry.url.includes("api.telegram.org")) return new URLSearchParams(entry.body).get("text") ?? "";
+  return entry.body;
+}
+
+// ──────────────────────────────── scenario ─────────────────────────────────
+console.log("1. configuration through the route");
+const saved = await request("POST", "/api/telegram-notify/config", JSON.stringify({
+  token: "123456:TEST-TOKEN",
+  chatId: "42",
+  minIntervalMs: 0
+}));
+check("POST /config answers 200", saved.status === 200, saved.raw);
+check("token is not echoed back", saved.json && saved.json.settings.token === "", JSON.stringify(saved.json?.settings?.token));
+check("hasToken flag is set", saved.json && saved.json.settings.hasToken === true);
+check("chat id saved", saved.json && saved.json.settings.chatId === "42");
+const onDisk = JSON.parse(readFileSync(join(home, "telegram-notify", "config.json"), "utf8"));
+check("settings file holds the token", onDisk.settings.token === "123456:TEST-TOKEN");
+check("settings file is versioned", onDisk.version === 1);
+
+console.log("2. approval waterfall");
+sent.length = 0;
+let nextCalled = 0;
+const approvalOutcome = await Promise.resolve(
+  handlers.get("approval/request")[0](
+    { agent: { session: { id: "session-1", header: { title: "Правка конфига" } } }, toolName: "pwsh", reason: "команда вне рабочей папки" },
+    () => { nextCalled += 1; return Promise.resolve("allowed-once"); }
+  )
+);
+await tick(60);
+check("next() is called exactly once", nextCalled === 1, String(nextCalled));
+check("next()'s outcome is returned", approvalOutcome === "allowed-once", String(approvalOutcome));
+check("one message was sent", sent.length === 1, JSON.stringify(sent.map((s) => s.body)));
+check("message names the tool and the reason", textOf(sent[0]).includes("pwsh") && textOf(sent[0]).includes("команда вне рабочей папки"), textOf(sent[0]));
+check("message carries the session title", textOf(sent[0]).includes("Правка конфига"), textOf(sent[0]));
+check("message goes to the Bot API with the raw token", sent[0] && sent[0].url === "https://api.telegram.org/bot123456:TEST-TOKEN/sendMessage", sent[0]?.url);
+check("chat id travels in the body", sent[0] && sent[0].body.includes("chat_id=42"), sent[0]?.body);
+
+console.log("3. question and plan review waterfalls");
+sent.length = 0;
+handlers.get("user-questions/request")[0]({ questions: [{ id: "q1", question: "Какой порт использовать?", intent: { kind: "question" } }] }, () => Promise.resolve({ answers: [] }));
+await tick(60);
+check("question message sent", sent.length === 1 && textOf(sent[0]).includes("модель задала вопрос"), textOf(sent[0]));
+check("question text included", textOf(sent[0]).includes("Какой порт"), textOf(sent[0]));
+sent.length = 0;
+handlers.get("user-questions/request")[0]({ questions: [{ id: "q2", question: "План на утверждение", intent: { kind: "plan-review" } }] }, () => Promise.resolve({ answers: [] }));
+await tick(60);
+check("plan review message sent", sent.length === 1 && textOf(sent[0]).includes("подтвердить план"), textOf(sent[0]));
+
+console.log("4. turn completion");
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-2", header: { title: "Сборка отчёта" } }, { type: "turn/end", data: { turn: 3, reason: { kind: "completed" } } });
+await tick(60);
+check("completion message sent", sent.length === 1 && textOf(sent[0]).includes("ход завершён"), textOf(sent[0]));
+check("completion names the session", textOf(sent[0]).includes("Сборка отчёта"), textOf(sent[0]));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-3", header: { parentSession: "session-2" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(60);
+check("subagent completion is muted", sent.length === 0, JSON.stringify(sent.map((s) => s.body)));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-4" }, { type: "turn/end", data: { turn: 1, reason: { kind: "aborted" } } });
+await tick(60);
+check("aborted turns stay silent", sent.length === 0);
+
+console.log("4b. session-log triggers (the scope-independent path)");
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-10", header: { title: "Лог вопросов" } }, {
+  type: "tool/call",
+  data: { turn: 2, step: 1, callId: "call-q9", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "q9", question: "Перезапускать ли сервис?" }] }) }
+});
+await tick(60);
+check("tool/call ask_user_question notifies", sent.length === 1 && textOf(sent[0]).includes("модель задала вопрос"), JSON.stringify(sent.map((s) => textOf(s))));
+check("the logged question text is used", sent[0] && textOf(sent[0]).includes("Перезапускать ли сервис"), textOf(sent[0]));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-10", header: {} }, {
+  type: "tool/call",
+  data: { turn: 2, step: 2, callId: "call-p1", name: "exit_plan_mode", arguments: JSON.stringify({ plan: "Сначала миграция, потом деплой" }) }
+});
+await tick(60);
+check("tool/call exit_plan_mode notifies as plan review", sent.length === 1 && textOf(sent[0]).includes("подтвердить план"), JSON.stringify(sent.map((s) => textOf(s))));
+check("the plan text is used", sent[0] && textOf(sent[0]).includes("Сначала миграция"), textOf(sent[0]));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-11", header: { title: "Права" } }, {
+  type: "approval/asked",
+  data: { id: "appr-1", toolName: "pwsh", callId: "call-a1", reason: "команда вне рабочей папки" }
+});
+await tick(60);
+check("approval/asked notifies", sent.length === 1 && textOf(sent[0]).includes("нужно разрешение"), JSON.stringify(sent.map((s) => textOf(s))));
+check("the approval names the tool and the reason", sent[0] && textOf(sent[0]).includes("pwsh") && textOf(sent[0]).includes("команда вне рабочей папки"), textOf(sent[0]));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-12", header: {} }, { type: "tool/call", data: { callId: "call-x", name: "pwsh", arguments: "{}" } });
+await tick(60);
+check("other tool calls stay silent", sent.length === 0, JSON.stringify(sent.map((s) => textOf(s))));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-13", header: { parentSession: "session-10" } }, {
+  type: "tool/call",
+  data: { callId: "call-sub", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "qs", question: "вопрос субагента" }] }) }
+});
+await tick(60);
+check("a subagent question is muted", sent.length === 0, JSON.stringify(sent.map((s) => textOf(s))));
+
+console.log("4c. one request seen twice notifies once");
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-14", header: {} }, {
+  type: "tool/call",
+  data: { callId: "call-dup", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "qdup", question: "Дубликат?" }] }) }
+});
+await tick(40);
+handlers.get("user-questions/request")[0]({
+  questions: [{ id: "qdup", question: "Дубликат?" }],
+  wait: { callId: "call-dup" }
+}, () => Promise.resolve({ answers: [] }));
+await tick(60);
+check("the waterfall sighting is collapsed by the shared id", sent.length === 1, JSON.stringify(sent.map((s) => textOf(s))));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-15", header: {} }, {
+  type: "approval/asked",
+  data: { id: "appr-dup", toolName: "pwsh", callId: "call-dup2", reason: "дубликат" }
+});
+await tick(40);
+handlers.get("approval/request")[0]({ agent: { session: { id: "session-15" } }, toolName: "pwsh", callId: "call-dup2", reason: "дубликат" }, () => Promise.resolve("allowed-once"));
+await tick(60);
+check("a duplicated approval notifies once", sent.length === 1, JSON.stringify(sent.map((s) => textOf(s))));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-16", header: {} }, {
+  type: "tool/call",
+  data: { callId: "call-q10", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "q10", question: "Первый вопрос" }] }) }
+});
+await tick(40);
+handlers.get("session/event")[0]({ id: "session-16", header: {} }, {
+  type: "tool/call",
+  data: { callId: "call-q11", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "q11", question: "Второй вопрос" }] }) }
+});
+await tick(60);
+check("two different questions in one session both notify", sent.length === 2, JSON.stringify(sent.map((s) => textOf(s))));
+
+console.log("4d. the conversation name comes from the title fold");
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-20", header: {} }, {
+  type: "tool/call",
+  data: { callId: "call-title", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "qt", question: "Вопрос с заголовком" }] }) }
+});
+await tick(60);
+check("a session with an empty header is still named", sent.length === 1 && textOf(sent[0]).includes("Удалённый доступ с телефона к агентам"), JSON.stringify(sent.map((s) => textOf(s))));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-22", header: { title: "Заголовок из шапки" } }, {
+  type: "tool/call",
+  data: { callId: "call-title2", name: "ask_user_question", arguments: JSON.stringify({ questions: [{ id: "qt2", question: "Вопрос из шапки" }] }) }
+});
+await tick(60);
+check("the header still names a session the fold does not know", sent.length === 1 && textOf(sent[0]).includes("Заголовок из шапки"), JSON.stringify(sent.map((s) => textOf(s))));
+
+console.log("5. a turn that stopped for an answer is not a completion");
+sent.length = 0;
+handlers.get("user-questions/request")[0]({ questions: [{ id: "q3", question: "Продолжать?", intent: { kind: "question" } }] }, () => Promise.resolve({ answers: [] }));
+await tick(40);
+handlers.get("session/event")[0]({ id: "?", header: {} }, { type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
+await tick(60);
+check("only the question went out", sent.length === 1 && textOf(sent[0]).includes("модель задала вопрос"), JSON.stringify(sent.map((s) => textOf(s))));
+
+console.log("6. relay mode");
+sent.length = 0;
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ mode: "relay", relayUrl: "http://192.168.2.1/cgi-bin/tgnotify", relaySecret: "s3cret" }));
+handlers.get("session/event")[0]({ id: "session-5", header: { title: "Релей" } }, { type: "turn/end", data: { turn: 9, reason: { kind: "completed" } } });
+await tick(60);
+check("relay request sent", sent.length === 1 && sent[0].url.startsWith("http://192.168.2.1/cgi-bin/tgnotify?secret=s3cret"), sent[0]?.url);
+check("relay body carries the credentials", sent[0] && sent[0].body.startsWith("#token 123456:TEST-TOKEN\n#chat 42\n"), JSON.stringify(sent[0]?.body));
+check("relay body carries the message", sent[0] && sent[0].body.includes("ход завершён"), sent[0]?.body);
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ mode: "direct" }));
+
+console.log("7. failure surfaces in the status line");
+sent.length = 0;
+telegramReply = { ok: false, status: 401, body: JSON.stringify({ ok: false, error_code: 401, description: "Unauthorized: invalid token specified" }) };
+const failedTest = await request("POST", "/api/telegram-notify/test");
+check("test reports failure", failedTest.json && failedTest.json.ok === false, failedTest.raw);
+check("failure description kept", failedTest.json && failedTest.json.lastResult.description.includes("Unauthorized"), failedTest.raw);
+const status = await request("GET", "/api/telegram-notify/status");
+check("status exposes the last result", status.json && status.json.lastResult.ok === false, status.raw);
+check("status points at the settings file", status.json && typeof status.json.statePath === "string" && status.json.statePath.includes("telegram-notify"), status.raw);
+telegramReply = { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { message_id: 2 } }) };
+
+console.log("8. bot check and chat id lookup");
+const check_ = await request("POST", "/api/telegram-notify/check");
+check("check bot answers", check_.json && check_.json.ok === true && check_.json.username === "test_bot", check_.raw);
+const chatId = await request("POST", "/api/telegram-notify/chat-id");
+check("chat id detected", chatId.json && chatId.json.chatId === "-1001234567890", chatId.raw);
+check("chat id title kept", chatId.json && chatId.json.title === "Домашний чат", chatId.raw);
+
+console.log("9. trust and method guards");
+connectionRejection = 403;
+const rejected = await request("POST", "/api/telegram-notify/test");
+check("connection rejection is honoured", rejected.status === 403, rejected.raw);
+connectionRejection = undefined;
+const notFound = await request("GET", "/api/telegram-notify/nope");
+check("unknown route answers 404", notFound.status === 404, notFound.raw);
+const wrongMethod = await request("PUT", "/api/telegram-notify/config");
+check("wrong method answers 404", wrongMethod.status === 404, wrongMethod.raw);
+const badBody = await request("POST", "/api/telegram-notify/config", "{not json");
+check("broken body answers 500", badBody.status === 500, badBody.raw);
+
+console.log("9b. settings page ping");
+const ping = await request("POST", "/api/telegram-notify/ping", "{}");
+check("ping answers ok", ping.status === 200 && ping.json.ok === true, ping.raw);
+check("ping returns a timestamp", typeof ping.json.clientSeenAt === "number" && ping.json.clientSeenAt > 0, ping.raw);
+const persistedPing = JSON.parse(readFileSync(join(home, "telegram-notify", "config.json"), "utf8"));
+check("the ping is persisted for later inspection", persistedPing.clientSeenAt === ping.json.clientSeenAt, String(persistedPing.clientSeenAt));
+const statusWithPing = await request("GET", "/api/telegram-notify/status");
+check("status exposes the ping", statusWithPing.json && statusWithPing.json.clientSeenAt > 0, statusWithPing.raw);
+
+console.log("9c. Telegram rate limit (429) is retried once");
+sent.length = 0;
+let rateLimited = true;
+const previousFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const target = String(url);
+  if (target.includes("api.telegram.org") && rateLimited) {
+    rateLimited = false;
+    sent.push({ url: target, method: init?.method ?? "GET", body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } }), { status: 429 });
+  }
+  return previousFetch(url, init);
+};
+const limited = await request("POST", "/api/telegram-notify/test", "{}");
+globalThis.fetch = previousFetch;
+check("the retry succeeded", limited.json && limited.json.ok === true, limited.raw);
+check("the retry is recorded", limited.json && limited.json.lastResult.retriedAfter429 === true, limited.raw);
+check("two attempts were made", sent.length === 2, String(sent.length));
+check("the first failure is kept for diagnosis", limited.json && String(limited.json.lastResult.firstDescription).includes("Too Many Requests"), limited.raw);
+
+console.log("9d. health endpoint (loopback diagnosis without browser credentials)");
+const health = await request("GET", "/api/telegram-notify/health");
+check("health answers on loopback", health.status === 200 && health.json.ok === true, health.raw);
+check("health reports settings presence, not values", health.json && health.json.settings.hasToken === true && health.json.settings.token === undefined, health.raw);
+check("health reports counters", health.json && typeof health.json.stats.attention === "number" && health.json.stats.attention >= 1, health.raw);
+check("health reports the page ping", health.json && health.json.clientSeenAt > 0, health.raw);
+check("health reports the last result without the message text", health.json && health.json.lastResult && health.json.lastResult.text === undefined, health.raw);
+const foreignResponse = fakeResponse();
+await route.handler(fakeRequest("GET", "/api/telegram-notify/health", undefined, {}, "10.0.0.5"), foreignResponse);
+check("health refuses a non-loopback caller", foreignResponse.status === 403, foreignResponse.payload);
+
+console.log("9e. event counters are persisted");
+const afterEvents = JSON.parse(readFileSync(join(home, "telegram-notify", "config.json"), "utf8"));
+check("attention counter persisted", afterEvents.stats && afterEvents.stats.attention >= 1, JSON.stringify(afterEvents.stats));
+check("done counter persisted", afterEvents.stats && afterEvents.stats.done >= 1, JSON.stringify(afterEvents.stats));
+check("last event time persisted", afterEvents.stats && afterEvents.stats.lastEventAt > 0, JSON.stringify(afterEvents.stats));
+
+console.log("10. master switch");
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ enabled: false }));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-6", header: {} }, { type: "turn/end", data: { turn: 4, reason: { kind: "completed" } } });
+await tick(60);
+check("disabled plugin sends nothing to Telegram", sent.length === 0, JSON.stringify(sent.map((s) => s.body)));
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ enabled: true }));
+
+console.log("11. state survives a reload");
+const second = await import(`${pathToFileURL(join(here, "..", "lib", "index.js")).href}?second`);
+const ctx2 = { ...ctx, on: () => () => {}, effect: () => () => {}, webServer: { register: () => () => {} }, get: () => null };
+const api2 = second.apply(ctx2);
+await api2.ready();
+check("reloaded plugin sees the saved token", api2.state.settings.token === "123456:TEST-TOKEN", JSON.stringify(api2.state.settings.token));
+check("reloaded plugin sees the chat id", api2.state.settings.chatId === "-1001234567890");
+void api;
+
+rmSync(home, { recursive: true, force: true });
+console.log("");
+if (failures.length === 0) {
+  console.log("all checks passed");
+} else {
+  console.log(`${failures.length} check(s) failed:\n- ${failures.join("\n- ")}`);
+  process.exitCode = 1;
+}

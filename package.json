@@ -1,0 +1,56 @@
+{
+  "name": "dsh-tg-bot",
+  "version": "0.1.0",
+  "description": "Mirror DeepSeek Harness notifications (approval / plan review / question / turn finished) to a Telegram bot, next to the desktop toasts.",
+  "license": "MIT",
+  "author": "Koliy82",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/host-test.mjs && node test/client-test.mjs && node test/client-render-test.mjs",
+    "test:relay": "node test/relay-e2e.mjs",
+    "send": "node lib/send.mjs",
+    "configure": "node lib/configure.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "telegram",
+    "telegram-bot",
+    "notifications"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/koliy82/dsh-tg-bot.git"
+  },
+  "homepage": "https://github.com/koliy82/dsh-tg-bot#readme",
+  "bugs": {
+    "url": "https://github.com/koliy82/dsh-tg-bot/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}
