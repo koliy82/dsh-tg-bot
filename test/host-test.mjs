@@ -14,6 +14,18 @@ process.env.DSH_HOME = home;
 
 const sent = [];
 let telegramReply = { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { message_id: 1 } }) };
+/** Updates the fake Bot API returns from the next getUpdates call. */
+const updatesQueue = [];
+/** Every sent message gets its own id, so reply bindings stay distinct. */
+let messageSeq = 0;
+const answerCalls = [];
+const promptCalls = [];
+const liveAgents = new Map([
+  ["session-log", { id: "session-log", session: { id: "session-log" } }],
+  ["session-opt", { id: "session-opt", session: { id: "session-opt" } }]
+]);
+let answerResult = true;
+let promptResult = { accepted: true };
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const target = String(url);
@@ -22,13 +34,16 @@ globalThis.fetch = async (url, init) => {
   if (target.includes("api.telegram.org")) {
     if (target.endsWith("/getMe")) return new Response(JSON.stringify({ ok: true, result: { username: "test_bot" } }), { status: 200 });
     if (target.endsWith("/getUpdates")) {
+      if (updatesQueue.length > 0) return new Response(JSON.stringify({ ok: true, result: updatesQueue.shift() }), { status: 200 });
       return new Response(JSON.stringify({ ok: true, result: [{ message: { chat: { id: -1001234567890, title: "Домашний чат" } } }] }), { status: 200 });
+    }
+    if (target.endsWith("/sendMessage") && telegramReply.ok) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageSeq } }), { status: 200 });
     }
     return new Response(typeof telegramReply.body === "string" ? telegramReply.body : "{}", { status: telegramReply.status });
   }
   return new Response(JSON.stringify({ ok: true }), { status: 200 });
 };
-void realFetch;
 
 // ─────────────────────────────── fake cordis ctx ────────────────────────────
 const handlers = new Map();
@@ -58,6 +73,33 @@ const ctx = {
     // tests expect it to know, so the header fallback stays covered elsewhere.
     if (name === "sessionTitle") {
       return { get: (session) => (titles.has(String(session?.id)) ? { title: titles.get(String(session.id)) } : undefined) };
+    }
+    // Two-way seam: answering a continued question and continuing a session.
+    if (name === "agents") {
+      return {
+        get: (id) => liveAgents.get(String(id)),
+        roots: () => [...liveAgents.values()]
+      };
+    }
+    if (name === "userQuestions") {
+      return {
+        answer: (agent, callId, answer) => {
+          answerCalls.push({ agent, callId, answer });
+          return answerResult;
+        }
+      };
+    }
+    if (name === "sessionController") {
+      return {
+        prompt: (request, signal) => {
+          promptCalls.push({ request, signal });
+          return Promise.resolve(promptResult);
+        },
+        resolveAgent: async (id) => {
+          const agent = liveAgents.get(String(id));
+          return agent ? { agent } : { error: new Error("not found") };
+        }
+      };
     }
     return null;
   },
@@ -128,7 +170,10 @@ console.log("1. configuration through the route");
 const saved = await request("POST", "/api/telegram-notify/config", JSON.stringify({
   token: "123456:TEST-TOKEN",
   chatId: "42",
-  minIntervalMs: 0
+  minIntervalMs: 0,
+  // The two-way poller is exercised on its own below; the notification
+  // sections must not race a background getUpdates loop.
+  interactive: false
 }));
 check("POST /config answers 200", saved.status === 200, saved.raw);
 check("token is not echoed back", saved.json && saved.json.settings.token === "", JSON.stringify(saved.json?.settings?.token));
@@ -380,6 +425,146 @@ await api2.ready();
 check("reloaded plugin sees the saved token", api2.state.settings.token === "123456:TEST-TOKEN", JSON.stringify(api2.state.settings.token));
 check("reloaded plugin sees the chat id", api2.state.settings.chatId === "-1001234567890");
 void api;
+
+console.log("12. two-way mode: buttons, replies, continuation");
+// Re-enable the poller, then take manual control of getUpdates.
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ interactive: true }));
+api.stopPolling();
+await tick(60);
+sent.length = 0;
+updatesQueue.length = 0;
+answerCalls.length = 0;
+promptCalls.length = 0;
+const allowedChatId = "-1001234567890";
+
+console.log("12a. a single question with options gets answer buttons");
+const pendingQuestion = handlers.get("user-questions/request")[0](
+  {
+    agent: { session: { id: "session-opt", header: { title: "Выбор порта" } } },
+    questions: [{ id: "q-opt", question: "Какой порт использовать?", options: [{ label: "8080" }, { label: "3000" }] }],
+    wait: { callId: "call-opt" }
+  },
+  () => new Promise(() => {})
+);
+await tick(100);
+const questionSend = sent
+  .map((entry) => ({ entry, body: new URLSearchParams(entry.body) }))
+  .find((item) => item.entry.url.endsWith("/sendMessage") && String(item.body.get("text")).includes("модель задала вопрос"));
+check("question message is sent", !!questionSend, JSON.stringify(sent.map((s) => s.body)));
+const questionKeyboard = questionSend ? JSON.parse(questionSend.body.get("reply_markup") || "null") : null;
+check("question carries inline buttons", !!(questionKeyboard && Array.isArray(questionKeyboard.inline_keyboard) && questionKeyboard.inline_keyboard.length === 2), JSON.stringify(questionKeyboard));
+check("the first button names the first option", !!(questionKeyboard && questionKeyboard.inline_keyboard[0][0].text === "8080"), JSON.stringify(questionKeyboard));
+check("the question text lists the options", !!(questionSend && String(questionSend.body.get("text")).includes("8080")), String(questionSend?.body.get("text")));
+const questionBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "question").slice(-1)[0];
+check("the question is bound to the session", !!(questionBinding && questionBinding.sessionId === "session-opt" && questionBinding.callId === "call-opt"), JSON.stringify(questionBinding));
+
+console.log("12b. pressing a button answers the waiting question");
+updatesQueue.push([{
+  update_id: 1001,
+  callback_query: {
+    id: "cb-1",
+    data: questionKeyboard.inline_keyboard[1][0].callback_data,
+    message: { message_id: questionBinding.messageId, chat: { id: Number(allowedChatId) } }
+  }
+}]);
+const polled = await api.pollOnce();
+const questionAnswer = await pendingQuestion;
+check("one update is handled", polled.ok === true && polled.updates === 1, JSON.stringify(polled));
+check("the button resolves the waiting question", questionAnswer.answers[0].id === "q-opt" && questionAnswer.answers[0].selected[0] === "3000", JSON.stringify(questionAnswer));
+check("the callback is acknowledged", sent.some((entry) => entry.url.endsWith("/answerCallbackQuery") && entry.body.includes("cb-1")), sent.map((s) => s.url).join(","));
+check("the keyboard is removed after the answer", sent.some((entry) => entry.url.endsWith("/editMessageReplyMarkup")), sent.map((s) => s.url).join(","));
+
+console.log("12c. a reply to the question message answers with custom text");
+sent.length = 0;
+const secondQuestion = handlers.get("user-questions/request")[0](
+  {
+    agent: { session: { id: "session-opt", header: { title: "Выбор порта" } } },
+    questions: [{ id: "q-free", question: "Что дальше?", options: [{ label: "Продолжить" }] }],
+    wait: { callId: "call-free" }
+  },
+  () => new Promise(() => {})
+);
+await tick(100);
+const freeBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "question").slice(-1)[0];
+updatesQueue.push([{
+  update_id: 1002,
+  message: {
+    message_id: 7001,
+    text: "сделай по-своему",
+    chat: { id: Number(allowedChatId) },
+    from: { is_bot: false },
+    reply_to_message: { message_id: freeBinding.messageId }
+  }
+}]);
+await api.pollOnce();
+const freeAnswer = await secondQuestion;
+check("a reply becomes the free-form answer", freeAnswer.answers[0].id === "q-free" && freeAnswer.answers[0].custom === "сделай по-своему", JSON.stringify(freeAnswer));
+
+console.log("12d. a timed-out question answers through userQuestions.answer");
+sent.length = 0;
+answerCalls.length = 0;
+handlers.get("session/event")[0]({ id: "session-log", header: { title: "Лог" } }, {
+  type: "tool/call",
+  data: {
+    callId: "call-log",
+    name: "ask_user_question",
+    arguments: JSON.stringify({ questions: [{ id: "q-log", question: "Перезапускать?", options: [{ label: "Да" }, { label: "Нет" }] }] })
+  }
+});
+await tick(100);
+const logBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "question").slice(-1)[0];
+updatesQueue.push([{
+  update_id: 1003,
+  callback_query: {
+    id: "cb-2",
+    data: `q:${logBinding.id}:0`,
+    message: { message_id: logBinding.messageId, chat: { id: Number(allowedChatId) } }
+  }
+}]);
+await api.pollOnce();
+check("a continued question goes through userQuestions.answer", answerCalls.length === 1 && answerCalls[0].callId === "call-log", JSON.stringify(answerCalls.map((call) => call.callId)));
+check("the chosen label is the answer", answerCalls[0] && answerCalls[0].answer.answers[0].selected[0] === "Да", JSON.stringify(answerCalls[0]?.answer));
+
+console.log("12e. a reply to a completion message continues that session");
+sent.length = 0;
+promptCalls.length = 0;
+handlers.get("session/event")[0]({ id: "session-reply", header: { title: "Продолжение" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(100);
+const doneSend = sent
+  .map((entry) => ({ entry, body: new URLSearchParams(entry.body) }))
+  .find((item) => item.entry.url.endsWith("/sendMessage") && String(item.body.get("text")).includes("ход завершён"));
+const doneText = doneSend ? doneSend.body.get("text") : "";
+check("the completion message shows the session id", doneText.includes("id: session-reply"), doneText);
+check("the completion message invites a reply", doneText.includes("реплаем"), doneText);
+const doneBinding = api.state.interactive.bindings.filter((binding) => binding.kind === "done").slice(-1)[0];
+updatesQueue.push([{
+  update_id: 1004,
+  message: {
+    message_id: 7002,
+    text: "продолжай, добавь тесты",
+    chat: { id: Number(allowedChatId) },
+    from: { is_bot: false },
+    reply_to_message: { message_id: doneBinding.messageId }
+  }
+}]);
+await api.pollOnce();
+check("the reply is sent to the same session", promptCalls.length === 1 && promptCalls[0].request.sessionId === "session-reply", JSON.stringify(promptCalls.map((call) => call.request.sessionId)));
+check("the reply text reaches the agent", promptCalls[0] && promptCalls[0].request.content[0].text === "продолжай, добавь тесты", JSON.stringify(promptCalls[0]?.request.content));
+check("continuing uses a fresh request id", promptCalls[0] && typeof promptCalls[0].request.requestId === "string" && promptCalls[0].request.requestId.length > 10, JSON.stringify(promptCalls[0]?.request.requestId));
+
+console.log("12f. a foreign chat cannot answer");
+sent.length = 0;
+updatesQueue.push([{
+  update_id: 1005,
+  message: { message_id: 7003, text: "чужой", chat: { id: 999 }, from: { is_bot: false }, reply_to_message: { message_id: doneBinding.messageId } }
+}]);
+await api.pollOnce();
+check("a foreign chat is ignored", promptCalls.length === 1, String(promptCalls.length));
+
+console.log("12g. status exposes the two-way state");
+const statusTwoway = await request("GET", "/api/telegram-notify/status");
+check("status exposes two-way state", statusTwoway.json && statusTwoway.json.interactive && statusTwoway.json.interactive.enabled === true, statusTwoway.raw);
+check("the poller is not reported as running in manual mode", statusTwoway.json && statusTwoway.json.interactive.polling === false, statusTwoway.raw);
 
 rmSync(home, { recursive: true, force: true });
 console.log("");
