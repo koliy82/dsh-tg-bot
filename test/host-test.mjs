@@ -26,6 +26,10 @@ const liveAgents = new Map([
   ["session-log", { id: "session-log", session: { id: "session-log" } }],
   ["session-opt", { id: "session-opt", session: { id: "session-opt" } }]
 ]);
+/** Groups the fake getChat knows, keyed by their canonical Telegram ids. */
+const knownChats = new Map([
+  ["-1005852647651", { id: -1005852647651, type: "supergroup", is_forum: true, title: "DSH agents" }]
+]);
 let answerResult = true;
 let promptResult = { accepted: true };
 const realFetch = globalThis.fetch;
@@ -34,7 +38,16 @@ globalThis.fetch = async (url, init) => {
   const body = typeof init?.body === "string" ? init.body : String(init?.body ?? "");
   sent.push({ url: target, method: init?.method ?? "GET", body });
   if (target.includes("api.telegram.org")) {
-    if (target.endsWith("/getMe")) return new Response(JSON.stringify({ ok: true, result: { username: "test_bot" } }), { status: 200 });
+    if (target.endsWith("/getMe")) return new Response(JSON.stringify({ ok: true, result: { id: 8862096767, username: "test_bot" } }), { status: 200 });
+    if (target.endsWith("/getChat")) {
+      const chatId = new URLSearchParams(body).get("chat_id");
+      const chat = chatId !== null ? knownChats.get(chatId) : undefined;
+      if (chat !== undefined) return new Response(JSON.stringify({ ok: true, result: chat }), { status: 200 });
+      return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: chat not found" }), { status: 400 });
+    }
+    if (target.endsWith("/getChatMember")) {
+      return new Response(JSON.stringify({ ok: true, result: { status: "administrator", can_manage_topics: true, can_post_messages: true } }), { status: 200 });
+    }
     if (target.endsWith("/getUpdates")) {
       if (updatesQueue.length > 0) return new Response(JSON.stringify({ ok: true, result: updatesQueue.shift() }), { status: 200 });
       return new Response(JSON.stringify({ ok: true, result: [{ message: { chat: { id: -1001234567890, title: "Домашний чат" } } }] }), { status: 200 });
@@ -684,6 +697,18 @@ console.log("14e. health exposes the forum state");
 const forumHealth = await request("GET", "/api/telegram-notify/health");
 check("health reports forum mode", forumHealth.json && forumHealth.json.interactive && forumHealth.json.interactive.forum && forumHealth.json.interactive.forum.enabled === true, forumHealth.raw);
 check("health counts topics", forumHealth.json && forumHealth.json.interactive.forum.topics >= 3, forumHealth.raw);
+api.stopPolling();
+
+console.log("15. forum group check (the second settings tab)");
+sent.length = 0;
+const forumChecked = await request("POST", "/api/telegram-notify/forum/check", JSON.stringify({ chatId: "5852647651" }));
+check("a pasted positive id resolves to the supergroup", !!(forumChecked.json && forumChecked.json.ok === true && forumChecked.json.chatId === "-1005852647651"), forumChecked.raw);
+check("the group title is returned", !!(forumChecked.json && forumChecked.json.title === "DSH agents"), forumChecked.raw);
+check("Topics are reported", !!(forumChecked.json && forumChecked.json.isForum === true), forumChecked.raw);
+check("bot rights are reported", !!(forumChecked.json && forumChecked.json.botAdmin === true && forumChecked.json.canManageTopics === true), forumChecked.raw);
+check("the canonical id is saved", api.state.settings.forumChatId === "-1005852647651", String(api.state.settings.forumChatId));
+const badForumCheck = await request("POST", "/api/telegram-notify/forum/check", JSON.stringify({ chatId: "12345" }));
+check("an unknown group is reported", !!(badForumCheck.json && badForumCheck.json.ok === false), badForumCheck.raw);
 api.stopPolling();
 
 rmSync(home, { recursive: true, force: true });

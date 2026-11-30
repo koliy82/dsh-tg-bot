@@ -25,6 +25,7 @@ let hostState = {
   statePath: "C:/Users/denkat/.dsh/telegram-notify/config.json",
   lastResult: null,
   clientSeenAt: 0,
+  interactive: { enabled: true, polling: true, forum: { enabled: false, chatId: "", topics: 0, recent: [] } },
   settings: {
     enabled: true, mode: "direct", token: "", chatId: "", relayUrl: "http://192.168.2.1/cgi-bin/tgnotify", relaySecret: "",
     relayCredentials: true, onAttention: true, onDone: true, ignoreSubagent: true, includeDetail: true, minIntervalMs: 2500,
@@ -47,6 +48,7 @@ function fakeFetch(url, init) {
     hostState = { ...hostState, lastResult: { at: Date.now(), ok: true, status: 200, description: "message sent", via: "direct" } };
     return Promise.resolve(new Response(JSON.stringify({ ok: true, lastResult: hostState.lastResult }), { status: 200 }));
   }
+  if (path.endsWith("/forum/check")) return Promise.resolve(new Response(JSON.stringify({ ok: true, chatId: "-1005852647651", title: "DSH agents", type: "supergroup", isForum: true, botStatus: "administrator", botAdmin: true, canManageTopics: true, description: "forum group" }), { status: 200 }));
   if (path.endsWith("/check")) return Promise.resolve(new Response(JSON.stringify({ ok: true, username: "test_bot", description: "" }), { status: 200 }));
   if (path.endsWith("/chat-id")) return Promise.resolve(new Response(JSON.stringify({ ok: true, chatId: "-100123", title: "Домашний чат" }), { status: 200 }));
   return Promise.resolve(new Response("{}", { status: 404 }));
@@ -247,6 +249,27 @@ function fakeFetchError() {
 await tick(40);
 rendered = renderer.render(View);
 check("the view still renders after failures", !!rendered.tree);
+
+console.log("6. second tab: forum group settings");
+const tabNodes = findAll(rendered.tree, (node) => typeof node.props?.className === "string"
+  && node.props.className.split(/\s+/).indexOf("dsh-tgn-tab") >= 0);
+check("renders two settings tabs", tabNodes.length === 2, String(tabNodes.length));
+check("the forum tab is named", textOf(tabNodes[1]).includes("Форум-группа"), textOf(tabNodes[1]));
+tabNodes[1].props.onClick();
+rendered = renderer.render(View);
+const forumText = textOf(rendered.tree);
+check("the forum tab shows the mode switch", forumText.includes("Включить форум-режим"), forumText.slice(0, 240));
+check("the forum tab shows the group field", forumText.includes("Группа-форум"), forumText.slice(0, 240));
+const forumButtons = findAll(rendered.tree, (node) => node.type === "button");
+const checkGroupButton = forumButtons.find((button) => textOf(button).includes("Проверить группу"));
+check("the forum tab offers group check", !!checkGroupButton, JSON.stringify(forumButtons.map(textOf)));
+calls.length = 0;
+checkGroupButton.props.onClick();
+await tick(140);
+check("the group check calls the host", calls.some((entry) => entry.url === "/api/telegram-notify/forum/check"), JSON.stringify(calls.map((c) => c.url)));
+const checkedText = textOf(renderer.render(View).tree);
+check("the check result is reported", checkedText.includes("DSH agents"), checkedText.slice(0, 320));
+tabNodes[0].props.onClick();
 
 console.log("");
 if (failures.length === 0) console.log("all checks passed");
