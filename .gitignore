@@ -39,3 +39,7 @@ desktop.ini
 # Temporary files
 *.tmp
 *.bak
+
+# local tunnel binaries
+tools/*.exe
+
