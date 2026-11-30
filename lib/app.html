@@ -72,15 +72,31 @@ button{font:inherit;color:inherit}
 .fatal-logo{margin-bottom:12px;font-size:34px;font-weight:700;letter-spacing:2px;color:var(--accent)}
 .fatal-title{margin:0 0 8px;font-size:18px;line-height:1.35}
 .fatal-text{margin:0;font-size:14px;color:var(--hint)}
+#logoutBtn{padding:5px 10px;border:1px solid var(--line);border-radius:14px;background:transparent;color:var(--hint);font-size:12.5px;line-height:1;cursor:pointer}
+#logoutBtn:active{opacity:.6}
+.login{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);overflow-y:auto}
+.login-card{width:100%;max-width:340px;padding:26px 22px;border:1px solid var(--line);border-radius:16px;background:var(--panel);text-align:center}
+.login-logo{margin-bottom:6px;font-size:32px;font-weight:700;letter-spacing:2px;color:var(--accent)}
+.login-title{margin:0 0 4px;font-size:19px;font-weight:600}
+.login-sub{margin:0 0 18px;font-size:13px;color:var(--hint)}
+.login-input{display:block;width:100%;margin:0 0 10px;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font:inherit;font-size:15px;outline:none}
+.login-input::placeholder{color:var(--hint)}
+.login-input:focus{border-color:var(--accent)}
+.login-error{min-height:18px;margin:2px 0 10px;font-size:13px;line-height:1.35;color:#e5534b}
+.login-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:44px;border:0;border-radius:10px;background:var(--accent);color:var(--accent-text);font-size:15px;font-weight:600;cursor:pointer}
+.login-btn:disabled{opacity:.65;cursor:default}
+.login-spin{width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:login-spin .7s linear infinite}
+@keyframes login-spin{to{transform:rotate(360deg)}}
 @media(max-width:899px){body[data-screen="sessions"] .chat-pane{display:none}body[data-screen="chat"] .sessions-pane{display:none}}
 @media(min-width:900px){.app{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,1fr);height:100vh;height:100dvh}.sessions-pane{border-right:1px solid var(--line)}#backBtn{display:none}}
 </style>
 </head>
 <body data-screen="sessions">
-<div class="app">
+<div class="app" id="appRoot">
   <section class="sessions-pane" aria-label="Беседы">
     <header class="pane-head">
       <h1>DSH</h1>
+      <button type="button" id="logoutBtn" hidden>Выйти</button>
       <button type="button" id="refreshBtn" aria-label="Обновить">⟳</button>
     </header>
     <div class="status" id="status" role="status" aria-live="polite"></div>
@@ -104,6 +120,21 @@ button{font:inherit;color:inherit}
   </section>
 </div>
 
+<div class="login" id="login" hidden>
+  <form class="login-card" id="loginForm" autocomplete="on">
+    <div class="login-logo">DSH</div>
+    <h2 class="login-title">Вход</h2>
+    <p class="login-sub">Введите логин и пароль из настроек плагина</p>
+    <input class="login-input" id="loginUser" type="text" name="login" placeholder="Логин" autocomplete="username" autocapitalize="off" spellcheck="false">
+    <input class="login-input" id="loginPass" type="password" name="password" placeholder="Пароль" autocomplete="current-password">
+    <div class="login-error" id="loginError" role="alert"></div>
+    <button type="submit" class="login-btn" id="loginBtn">
+      <span class="login-spin" id="loginSpin" hidden></span>
+      <span id="loginBtnText">Войти</span>
+    </button>
+  </form>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <div class="fatal" id="fatal" hidden>
@@ -120,11 +151,16 @@ button{font:inherit;color:inherit}
 var API_STATE="/api/telegram-notify/app/api/state";
 var API_MESSAGES="/api/telegram-notify/app/api/messages";
 var API_SEND="/api/telegram-notify/app/api/send";
-var st={list:[],listSig:"",sid:null,title:"Беседа",mSig:"",ticks:0,stop:false,sending:false,busyS:false,busyM:false,timer:0};
+var API_LOGIN="/api/telegram-notify/app/api/login";
+var TOKEN_KEY="dsh-tg-bot-mini-token";
+var st={list:[],listSig:"",sid:null,title:"Беседа",mSig:"",ticks:0,stop:false,sending:false,busyS:false,busyM:false,timer:0,mode:"",token:"",tokenMode:false,loginBusy:false};
 var el={},toastT=0,errAt=0;
 
 function app(){return(window.Telegram&&window.Telegram.WebApp)||null}
-function initData(){var a=app();return a&&typeof a.initData==="string"?a.initData:""}
+function tgInitData(){var a=app();return a&&typeof a.initData==="string"?a.initData:""}
+function loadToken(){try{var t=window.localStorage.getItem(TOKEN_KEY);if(t)st.token=String(t)}catch(e){}}
+function saveToken(t){try{window.localStorage.setItem(TOKEN_KEY,String(t))}catch(e){}}
+function dropToken(){st.token="";try{window.localStorage.removeItem(TOKEN_KEY)}catch(e){}}
 function $(id){return document.getElementById(id)}
 function pad(n){return n<10?"0"+n:""+n}
 function fmtTime(v){
@@ -161,7 +197,7 @@ function applyTheme(){
 }
 function fatal(title,text){
   st.stop=true;
-  if(st.timer){clearInterval(st.timer);st.timer=0}
+  stopPolling();
   if(!el.fatal)return;
   el.fatalTitle.textContent=title;
   el.fatalText.textContent=text||"";
@@ -176,30 +212,103 @@ function toast(msg,kind){
   toastT=setTimeout(function(){el.toast.className="toast"},4000);
 }
 function notify(msg){var n=Date.now();if(n-errAt<15000)return;errAt=n;toast(msg,"error")}
-function api(url,extra){
-  var body={initData:initData()},k;
-  if(extra)for(k in extra)if(Object.prototype.hasOwnProperty.call(extra,k))body[k]=extra[k];
-  return fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(body)}).then(function(res){
-    return res.json().catch(function(){return null}).then(function(json){
-      if(!res.ok||!json||json.ok!==true){
-        var e=new Error("request failed");
-        e.status=res.status;
-        e.code=json&&json.error?String(json.error):"";
-        throw e;
-      }
-      return json;
-    });
+function parse(res){
+  return res.json().catch(function(){return null}).then(function(json){
+    if(!res.ok||!json||json.ok!==true){
+      var e=new Error("request failed");
+      e.status=res.status;
+      e.code=json&&json.error?String(json.error):"";
+      throw e;
+    }
+    return json;
   });
 }
+function api(url,extra){
+  var body={initData:tgInitData(),token:st.token||""},k;
+  if(extra)for(k in extra)if(Object.prototype.hasOwnProperty.call(extra,k))body[k]=extra[k];
+  return fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(body)}).then(parse);
+}
+function loginRequest(login,password){
+  return fetch(API_LOGIN,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify({login:login,password:password})}).then(parse);
+}
 function handleError(e,where){
-  if(st.stop)return;
-  if(e&&e.status===401)return fatal("Откройте через кнопку бота в Telegram","Данные авторизации Telegram не приняты. Закройте Mini App и откройте снова.");
+  if(st.stop||st.mode!=="app")return;
+  if(e&&e.status===401){dropToken();st.tokenMode=false;showLogin("Войдите снова.");return}
   if(e&&e.code==="disabled")return fatal("Mini App отключён","Включите Mini App в настройках плагина telegram-notify.");
   if(typeof navigator!=="undefined"&&navigator.onLine===false)return status("Нет подключения");
   status(where==="send"?"Сообщение не отправлено":"Не удалось обновить");
   notify(where==="send"?"Сообщение не отправлено":"Нет связи с DSH");
 }
 function screen(n){document.body.setAttribute("data-screen",n)}
+function startPolling(){if(st.timer)return;st.timer=setInterval(tick,1000)}
+function stopPolling(){if(st.timer){clearInterval(st.timer);st.timer=0}}
+function resetChat(){
+  st.sid=null;st.mSig="";st.title="Беседа";
+  if(el.feed){el.feed.textContent="";el.feed.hidden=true}
+  if(el.composer)el.composer.hidden=true;
+  if(el.chatHead)el.chatHead.hidden=true;
+  if(el.placeholder)el.placeholder.hidden=false;
+  if(el.input){el.input.value="";resizeInput()}
+  if(el.list)markActive();
+}
+function setLoginBusy(on){
+  st.loginBusy=!!on;
+  if(el.loginBtn)el.loginBtn.disabled=!!on;
+  if(el.loginSpin)el.loginSpin.hidden=!on;
+  if(el.loginBtnText)el.loginBtnText.textContent=on?"Вход…":"Войти";
+}
+function showLogin(reason){
+  st.mode="login";
+  stopPolling();
+  st.list=[];st.listSig="";st.sid=null;
+  if(el.list)el.list.textContent="";
+  resetChat();
+  if(el.appRoot)el.appRoot.hidden=true;
+  if(el.logout)el.logout.hidden=true;
+  if(el.login)el.login.hidden=false;
+  if(el.loginError)el.loginError.textContent=reason||"";
+  setLoginBusy(false);
+  try{if(el.loginUser)el.loginUser.focus()}catch(e){}
+}
+function enterApp(){
+  st.mode="app";st.stop=false;
+  if(el.login)el.login.hidden=true;
+  if(el.loginError)el.loginError.textContent="";
+  if(el.appRoot)el.appRoot.hidden=false;
+  if(el.logout)el.logout.hidden=!st.tokenMode;
+  screen("sessions");
+  startPolling();
+  loadList(true);
+}
+function submitLogin(ev){
+  if(ev)ev.preventDefault();
+  if(st.loginBusy||st.mode!=="login")return;
+  var login=el.loginUser.value.trim(),pass=el.loginPass.value;
+  if(!login||!pass){el.loginError.textContent="Введите логин и пароль";return}
+  el.loginError.textContent="";
+  setLoginBusy(true);
+  loginRequest(login,pass).then(function(data){
+    var t=data&&typeof data.token==="string"?data.token:"";
+    if(!t){setLoginBusy(false);el.loginError.textContent="Не удалось войти";return}
+    st.token=t;st.tokenMode=true;saveToken(t);
+    el.loginPass.value="";
+    setLoginBusy(false);
+    enterApp();
+  }).catch(function(e){
+    setLoginBusy(false);
+    var msg="Не удалось войти";
+    if(e&&e.status===400)msg="Вход по паролю не настроен в плагине";
+    else if(e&&e.status===401)msg="Неверный логин или пароль";
+    else if(e&&e.status===429)msg="Слишком много попыток, подождите минуту";
+    else if(!e||!e.status)msg="Нет связи с DSH";
+    el.loginError.textContent=msg;
+  });
+}
+function logout(){
+  dropToken();st.tokenMode=false;
+  el.loginPass.value="";
+  showLogin("");
+}
 function emptyBox(title,sub){
   var b=document.createElement("div"),t=document.createElement("div"),s;
   b.className="empty";
@@ -237,6 +346,7 @@ function loadList(showStatus){
   st.busyS=true;
   if(showStatus)status("Загрузка…");
   api(API_STATE,null).then(function(data){
+    if(st.mode!=="app")return;
     var list=Array.isArray(data.sessions)?data.sessions:[],sig=JSON.stringify(list),i,active=null;
     if(sig!==st.listSig){st.listSig=sig;st.list=list;renderList()}
     for(i=0;i<st.list.length;i++)if(st.list[i]&&st.list[i].id===st.sid){active=st.list[i];break}
@@ -275,7 +385,7 @@ function loadMsgs(first){
   st.busyM=true;
   if(first){el.feed.textContent="";feedNote("Загрузка…")}
   api(API_MESSAGES,{sessionId:sid}).then(function(data){
-    if(sid!==st.sid)return;
+    if(st.mode!=="app"||sid!==st.sid)return;
     var session=data.session||{},msgs=Array.isArray(data.messages)?data.messages:[],sig=JSON.stringify(msgs);
     if(session.title){st.title=String(session.title);el.chatTitle.textContent=st.title}
     if(sig===st.mSig)return;
@@ -316,6 +426,7 @@ function sendText(){
   if(!text||st.sending||st.stop||!sid)return;
   st.sending=true;el.send.disabled=true;
   api(API_SEND,{sessionId:sid,text:text}).then(function(){
+    if(st.mode!=="app")return;
     el.input.value="";
     resizeInput();
     try{el.input.focus()}catch(e){}
@@ -334,7 +445,7 @@ function onFeedClick(ev){
   window.open(url,"_blank","noopener");
 }
 function tick(){
-  if(st.stop||document.visibilityState==="hidden")return;
+  if(st.stop||st.mode!=="app"||document.visibilityState==="hidden")return;
   st.ticks++;
   if(st.sid&&st.ticks%3===0)loadMsgs(false);
   if(st.ticks%5===0)loadList(false);
@@ -342,11 +453,13 @@ function tick(){
 function onVis(){
   if(document.visibilityState!=="visible")return;
   st.ticks=0;
-  if(st.stop)return;
+  if(st.stop||st.mode!=="app")return;
   loadList(false);
   if(st.sid)loadMsgs(false);
 }
 function bind(){
+  el.loginForm.addEventListener("submit",submitLogin);
+  el.logout.addEventListener("click",logout);
   el.refresh.addEventListener("click",function(){st.ticks=0;loadList(true);if(st.sid)loadMsgs(false)});
   el.back.addEventListener("click",function(){screen("sessions")});
   el.list.addEventListener("click",function(ev){
@@ -363,22 +476,23 @@ function bind(){
   el.feed.addEventListener("click",onFeedClick);
 }
 function collect(){
-  el={status:$("status"),list:$("sessionsList"),refresh:$("refreshBtn"),placeholder:$("placeholder"),chatHead:$("chatHead"),chatTitle:$("chatTitle"),back:$("backBtn"),feed:$("feed"),composer:$("composer"),input:$("input"),send:$("sendBtn"),toast:$("toast"),fatal:$("fatal"),fatalTitle:$("fatalTitle"),fatalText:$("fatalText")};
+  el={status:$("status"),list:$("sessionsList"),refresh:$("refreshBtn"),placeholder:$("placeholder"),chatHead:$("chatHead"),chatTitle:$("chatTitle"),back:$("backBtn"),feed:$("feed"),composer:$("composer"),input:$("input"),send:$("sendBtn"),toast:$("toast"),fatal:$("fatal"),fatalTitle:$("fatalTitle"),fatalText:$("fatalText"),appRoot:$("appRoot"),logout:$("logoutBtn"),login:$("login"),loginForm:$("loginForm"),loginUser:$("loginUser"),loginPass:$("loginPass"),loginError:$("loginError"),loginBtn:$("loginBtn"),loginSpin:$("loginSpin"),loginBtnText:$("loginBtnText")};
 }
 function boot(){
   collect();
   bind();
   applyTheme();
   var a=app();
-  if(!a)return fatal("Откройте через кнопку бота в Telegram","Эта страница работает только внутри Telegram.");
-  try{if(a.ready)a.ready()}catch(e){}
-  try{if(a.expand)a.expand()}catch(e){}
-  if(!initData())return fatal("Откройте через кнопку бота в Telegram","Telegram не передал данные авторизации. Откройте Mini App кнопкой бота.");
-  try{if(a.onEvent)a.onEvent("themeChanged",applyTheme)}catch(e){}
-  screen("sessions");
-  loadList(true);
-  st.timer=setInterval(tick,1000);
+  if(a){
+    try{if(a.ready)a.ready()}catch(e){}
+    try{if(a.expand)a.expand()}catch(e){}
+    try{if(a.onEvent)a.onEvent("themeChanged",applyTheme)}catch(e){}
+  }
+  loadToken();
   document.addEventListener("visibilitychange",onVis);
+  if(tgInitData()){st.tokenMode=false;enterApp();return}
+  if(st.token){st.tokenMode=true;enterApp();return}
+  showLogin("");
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",boot);else boot();
 })();

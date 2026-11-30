@@ -859,6 +859,45 @@ api.stopPolling();
 const appOffAgain = await request("GET", "/api/telegram-notify/app");
 check("disabling hides the Mini App", appOffAgain.status === 404, appOffAgain.raw);
 
+console.log("19. Mini App: browser login with a login and password");
+await request("POST", "/api/telegram-notify/config", JSON.stringify({
+  miniApp: true,
+  miniAppUrl: "https://tunnel.example",
+  miniAppUsers: "725757421",
+  miniAppLogin: "koliy82",
+  miniAppPassword: "s3cret-pass"
+}));
+api.stopPolling();
+await tick(120);
+const loginHealth = await request("GET", "/api/telegram-notify/health");
+check("health reports the password gate", !!(loginHealth.json && loginHealth.json.settings.miniAppPasswordSet === true && loginHealth.json.settings.miniAppLoginSet === true), loginHealth.raw);
+const configPublic = await request("GET", "/api/telegram-notify/config");
+check("the password never leaves the host", !!(configPublic.json && configPublic.json.settings.miniAppPassword === "" && configPublic.json.settings.hasMiniAppPassword === true), configPublic.raw);
+const noAuth = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({}));
+check("an anonymous API call asks for login", !!(noAuth.status === 401 && noAuth.json && noAuth.json.error === "login_required"), noAuth.raw);
+const wrongLogin = await request("POST", "/api/telegram-notify/app/api/login", JSON.stringify({ login: "koliy82", password: "wrong" }));
+check("a wrong password is rejected", !!(wrongLogin.status === 401 && wrongLogin.json && wrongLogin.json.error === "bad_credentials"), wrongLogin.raw);
+const goodLogin = await request("POST", "/api/telegram-notify/app/api/login", JSON.stringify({ login: "koliy82", password: "s3cret-pass" }));
+check("the right password returns a session token", !!(goodLogin.status === 200 && goodLogin.json && typeof goodLogin.json.token === "string" && goodLogin.json.token.length >= 32), goodLogin.raw);
+const tokenState = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ token: goodLogin.json.token }));
+check("the session token opens the API", !!(tokenState.status === 200 && tokenState.json && tokenState.json.ok === true), tokenState.raw);
+const fakeToken = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ token: "deadbeef" }));
+check("an unknown session token is rejected", fakeToken.status === 401, fakeToken.raw);
+const telegramStillWorks = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ initData: miniInitData(725757421) }));
+check("Telegram initData still bypasses the password", telegramStillWorks.status === 200, telegramStillWorks.raw);
+promptCalls.length = 0;
+const tokenSend = await request("POST", "/api/telegram-notify/app/api/send", JSON.stringify({ token: goodLogin.json.token, sessionId: "session-md", text: "из браузера" }));
+check("the password session can send messages", !!(tokenSend.status === 200 && tokenSend.json.ok === true && promptCalls.length === 1), tokenSend.raw);
+const appPageLogin = await request("GET", "/api/telegram-notify/app");
+check("the page ships the login screen", appPageLogin.raw.includes("Войти"), appPageLogin.raw.slice(0, 200));
+for (let attempt = 0; attempt < 5; attempt += 1) {
+  await request("POST", "/api/telegram-notify/app/api/login", JSON.stringify({ login: "koliy82", password: `nope-${attempt}` }));
+}
+const throttled = await request("POST", "/api/telegram-notify/app/api/login", JSON.stringify({ login: "koliy82", password: "s3cret-pass" }));
+check("repeated failures are throttled", throttled.status === 429, throttled.raw);
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ miniApp: false }));
+api.stopPolling();
+
 rmSync(home, { recursive: true, force: true });
 console.log("");
 if (failures.length === 0) {
