@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>DSH</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#17212b;--text:#e9edf2;--panel:#1e2a36;--accent:#2aabee;--accent-text:#fff;--hint:#8a9aa9;--line:rgba(255,255,255,.12)}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+button{font:inherit;color:inherit}
+.app{display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
+.sessions-pane,.chat-pane{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;min-width:0;background:var(--bg)}
+.pane-head{display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top,0px)) 16px 10px}
+.pane-head h1{margin:0;flex:1;font-size:21px;letter-spacing:1px}
+#refreshBtn{width:36px;height:36px;border:0;border-radius:50%;background:var(--panel);color:var(--text);font-size:18px;line-height:1;cursor:pointer}
+#refreshBtn:active{opacity:.6}
+.status{padding:0 16px 4px;font-size:12px;color:var(--hint)}
+.status:empty{display:none}
+.list{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.row{display:flex;flex-direction:column;gap:2px;width:100%;padding:12px 16px;border:0;border-bottom:1px solid var(--line);background:transparent;text-align:left;cursor:pointer}
+.row:active,.row.active{background:var(--panel)}
+.row-top{display:flex;align-items:baseline;gap:8px;width:100%}
+.row-title{flex:1 1 auto;min-width:0;font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row-time{flex:0 0 auto;font-size:11.5px;color:var(--hint);white-space:nowrap}
+.row-preview{font-size:13px;color:var(--hint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.placeholder{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px;text-align:center;color:var(--hint)}
+.placeholder-logo{font-size:32px;font-weight:700;letter-spacing:2px;color:var(--accent)}
+.placeholder-text{font-size:14px}
+.chat-head{display:flex;align-items:center;gap:6px;padding:calc(8px + env(safe-area-inset-top,0px)) 14px 8px;background:var(--panel);border-bottom:1px solid var(--line)}
+.chat-head h2{flex:1 1 auto;min-width:0;margin:0;font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.back{width:34px;height:34px;padding:0 0 4px;border:0;border-radius:50%;background:transparent;color:var(--accent);font-size:28px;line-height:1;cursor:pointer}
+.feed{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:12px 12px 14px}
+.feed-note{padding:26px 12px;text-align:center;font-size:13px;color:var(--hint)}
+.msg{display:flex;margin:0 0 8px}
+.msg.user{justify-content:flex-end}
+.bubble{max-width:min(80%,560px);padding:8px 11px 6px;border-radius:14px;background:var(--panel);box-shadow:0 1px 1px rgba(0,0,0,.1)}
+.msg.assistant .bubble{border-bottom-left-radius:5px}
+.msg.user .bubble{background:var(--accent);color:var(--accent-text);border-bottom-right-radius:5px}
+.bubble .body{overflow-wrap:anywhere;word-break:break-word}
+.bubble .body>:first-child{margin-top:0}
+.bubble .body>:last-child{margin-bottom:0}
+.bubble p{margin:.35em 0}
+.bubble b,.bubble strong{font-weight:650}
+.bubble a{color:inherit;text-decoration:underline}
+.bubble pre{margin:.45em 0;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.22);overflow-x:auto}
+.bubble code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.bubble pre code{font-size:12.5px}
+.bubble blockquote{margin:.4em 0;padding:0 0 0 10px;border-left:3px solid currentColor;opacity:.85}
+.bubble ul,.bubble ol{margin:.35em 0;padding-left:1.25em}
+.bubble li{margin:.15em 0}
+.bubble tg-spoiler{background:rgba(128,128,128,.35);border-radius:4px}
+.time{margin-top:3px;font-size:11px;line-height:1;text-align:right;opacity:.62;white-space:nowrap}
+.empty{padding:44px 24px;text-align:center;color:var(--hint)}
+.empty-title{margin-bottom:4px;font-size:15px;font-weight:600;color:var(--text)}
+.empty-sub{font-size:13px}
+.empty.in-feed{padding:32px 16px}
+.composer{display:flex;align-items:flex-end;gap:8px;flex:0 0 auto;padding:8px 10px calc(8px + env(safe-area-inset-bottom,0px));background:var(--panel);border-top:1px solid var(--line)}
+#input{flex:1 1 auto;min-width:0;min-height:40px;max-height:120px;resize:none;padding:10px 14px;border:1px solid var(--line);border-radius:20px;background:var(--bg);color:var(--text);font:inherit;line-height:1.35;outline:none}
+#input::placeholder{color:var(--hint)}
+.send{width:40px;height:40px;border:0;border-radius:50%;background:var(--accent);color:var(--accent-text);font-size:16px;line-height:1;cursor:pointer}
+.send:active{opacity:.8}
+.send:disabled{opacity:.45;cursor:default}
+.toast{position:fixed;left:50%;bottom:calc(78px + env(safe-area-inset-bottom,0px));transform:translate(-50%,8px);max-width:88%;padding:9px 14px;border-radius:10px;background:rgba(20,24,30,.94);color:#fff;font-size:13px;text-align:center;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:40}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.error{background:#b3261e}
+.fatal{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);z-index:60}
+.fatal-card{max-width:340px;text-align:center}
+.fatal-logo{margin-bottom:12px;font-size:34px;font-weight:700;letter-spacing:2px;color:var(--accent)}
+.fatal-title{margin:0 0 8px;font-size:18px;line-height:1.35}
+.fatal-text{margin:0;font-size:14px;color:var(--hint)}
+@media(max-width:899px){body[data-screen="sessions"] .chat-pane{display:none}body[data-screen="chat"] .sessions-pane{display:none}}
+@media(min-width:900px){.app{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,1fr);height:100vh;height:100dvh}.sessions-pane{border-right:1px solid var(--line)}#backBtn{display:none}}
+</style>
+</head>
+<body data-screen="sessions">
+<div class="app">
+  <section class="sessions-pane" aria-label="Беседы">
+    <header class="pane-head">
+      <h1>DSH</h1>
+      <button type="button" id="refreshBtn" aria-label="Обновить">⟳</button>
+    </header>
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+    <div class="list" id="sessionsList"></div>
+  </section>
+
+  <section class="chat-pane" aria-label="Чат">
+    <div class="placeholder" id="placeholder">
+      <div class="placeholder-logo">DSH</div>
+      <div class="placeholder-text">Выберите беседу</div>
+    </div>
+    <header class="chat-head" id="chatHead" hidden>
+      <button type="button" class="back" id="backBtn" aria-label="Назад">‹</button>
+      <h2 id="chatTitle">Беседа</h2>
+    </header>
+    <div class="feed" id="feed" hidden></div>
+    <form class="composer" id="composer" autocomplete="off" hidden>
+      <textarea id="input" rows="1" placeholder="Сообщение" enterkeyhint="send" aria-label="Сообщение"></textarea>
+      <button type="submit" class="send" id="sendBtn" aria-label="Отправить">➤</button>
+    </form>
+  </section>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="fatal" id="fatal" hidden>
+  <div class="fatal-card">
+    <div class="fatal-logo">DSH</div>
+    <h2 class="fatal-title" id="fatalTitle">Откройте через кнопку бота в Telegram</h2>
+    <p class="fatal-text" id="fatalText"></p>
+  </div>
+</div>
+
+<script>
+(function(){
+"use strict";
+var API_STATE="/api/telegram-notify/app/api/state";
+var API_MESSAGES="/api/telegram-notify/app/api/messages";
+var API_SEND="/api/telegram-notify/app/api/send";
+var st={list:[],listSig:"",sid:null,title:"Беседа",mSig:"",ticks:0,stop:false,sending:false,busyS:false,busyM:false,timer:0};
+var el={},toastT=0,errAt=0;
+
+function app(){return(window.Telegram&&window.Telegram.WebApp)||null}
+function initData(){var a=app();return a&&typeof a.initData==="string"?a.initData:""}
+function $(id){return document.getElementById(id)}
+function pad(n){return n<10?"0"+n:""+n}
+function fmtTime(v){
+  var t=Number(v);
+  if(!t||!isFinite(t))return"";
+  var d=new Date(t),now=new Date();
+  if(isNaN(d.getTime()))return"";
+  var hm=pad(d.getHours())+":"+pad(d.getMinutes());
+  if(d.toDateString()===now.toDateString())return hm;
+  var y=new Date(now.getTime());y.setDate(now.getDate()-1);
+  if(d.toDateString()===y.toDateString())return"вчера "+hm;
+  var dm=pad(d.getDate())+"."+pad(d.getMonth()+1);
+  return d.getFullYear()===now.getFullYear()?dm+" "+hm:dm+"."+String(d.getFullYear()).slice(-2)+" "+hm;
+}
+function edgeColor(h){
+  var m=/^#([0-9a-fA-F]{6})$/.exec(h||"");
+  if(m)return"#"+m[1]+"2e";
+  var s=/^#([0-9a-fA-F]{3})$/.exec(h||"");
+  if(s)return"#"+s[1].replace(/./g,"$&$&")+"2e";
+  return"rgba(128,128,128,.28)";
+}
+function applyTheme(){
+  var a=app(),p=(a&&a.themeParams)||{},r=document.documentElement.style;
+  var bg=p.bg_color||"#17212b",text=p.text_color||"#e9edf2";
+  r.setProperty("--bg",bg);
+  r.setProperty("--text",text);
+  r.setProperty("--panel",p.secondary_bg_color||"#1e2a36");
+  r.setProperty("--accent",p.button_color||p.link_color||"#2aabee");
+  r.setProperty("--accent-text",p.button_text_color||"#fff");
+  r.setProperty("--hint",p.hint_color||"#8a9aa9");
+  r.setProperty("--line",edgeColor(text));
+  try{if(a&&a.setHeaderColor)a.setHeaderColor(bg)}catch(e){}
+  try{if(a&&a.setBackgroundColor)a.setBackgroundColor(bg)}catch(e){}
+}
+function fatal(title,text){
+  st.stop=true;
+  if(st.timer){clearInterval(st.timer);st.timer=0}
+  if(!el.fatal)return;
+  el.fatalTitle.textContent=title;
+  el.fatalText.textContent=text||"";
+  el.fatal.hidden=false;
+}
+function status(t){if(el.status)el.status.textContent=t||""}
+function toast(msg,kind){
+  if(!el.toast)return;
+  el.toast.textContent=msg;
+  el.toast.className="toast show"+(kind?" "+kind:"");
+  clearTimeout(toastT);
+  toastT=setTimeout(function(){el.toast.className="toast"},4000);
+}
+function notify(msg){var n=Date.now();if(n-errAt<15000)return;errAt=n;toast(msg,"error")}
+function api(url,extra){
+  var body={initData:initData()},k;
+  if(extra)for(k in extra)if(Object.prototype.hasOwnProperty.call(extra,k))body[k]=extra[k];
+  return fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(body)}).then(function(res){
+    return res.json().catch(function(){return null}).then(function(json){
+      if(!res.ok||!json||json.ok!==true){
+        var e=new Error("request failed");
+        e.status=res.status;
+        e.code=json&&json.error?String(json.error):"";
+        throw e;
+      }
+      return json;
+    });
+  });
+}
+function handleError(e,where){
+  if(st.stop)return;
+  if(e&&e.status===401)return fatal("Откройте через кнопку бота в Telegram","Данные авторизации Telegram не приняты. Закройте Mini App и откройте снова.");
+  if(e&&e.code==="disabled")return fatal("Mini App отключён","Включите Mini App в настройках плагина telegram-notify.");
+  if(typeof navigator!=="undefined"&&navigator.onLine===false)return status("Нет подключения");
+  status(where==="send"?"Сообщение не отправлено":"Не удалось обновить");
+  notify(where==="send"?"Сообщение не отправлено":"Нет связи с DSH");
+}
+function screen(n){document.body.setAttribute("data-screen",n)}
+function emptyBox(title,sub){
+  var b=document.createElement("div"),t=document.createElement("div"),s;
+  b.className="empty";
+  t.className="empty-title";t.textContent=title;b.appendChild(t);
+  if(sub){s=document.createElement("div");s.className="empty-sub";s.textContent=sub;b.appendChild(s)}
+  return b;
+}
+function renderList(){
+  var list=el.list,i,s,row,top,title,time,preview,frag;
+  list.textContent="";
+  if(!st.list.length){list.appendChild(emptyBox("Пока нет сообщений","Здесь появятся беседы с DSH."));return}
+  frag=document.createDocumentFragment();
+  for(i=0;i<st.list.length;i++){
+    s=st.list[i]||{};
+    row=document.createElement("button");
+    row.type="button";
+    row.className="row"+(s.id===st.sid?" active":"");
+    row.setAttribute("data-id",s.id==null?"":String(s.id));
+    top=document.createElement("span");top.className="row-top";
+    title=document.createElement("span");title.className="row-title";title.textContent=s.title?String(s.title):"Без названия";
+    time=document.createElement("span");time.className="row-time";time.textContent=fmtTime(s.updatedAt);
+    top.appendChild(title);top.appendChild(time);
+    preview=document.createElement("span");preview.className="row-preview";preview.textContent=s.preview?String(s.preview):"Нет сообщений";
+    row.appendChild(top);row.appendChild(preview);
+    frag.appendChild(row);
+  }
+  list.appendChild(frag);
+}
+function markActive(){
+  var rows=el.list.querySelectorAll(".row"),i,on;
+  for(i=0;i<rows.length;i++){on=rows[i].getAttribute("data-id")===st.sid;rows[i].classList.toggle("active",on)}
+}
+function loadList(showStatus){
+  if(st.busyS||st.stop)return;
+  st.busyS=true;
+  if(showStatus)status("Загрузка…");
+  api(API_STATE,null).then(function(data){
+    var list=Array.isArray(data.sessions)?data.sessions:[],sig=JSON.stringify(list),i,active=null;
+    if(sig!==st.listSig){st.listSig=sig;st.list=list;renderList()}
+    for(i=0;i<st.list.length;i++)if(st.list[i]&&st.list[i].id===st.sid){active=st.list[i];break}
+    if(active&&active.title){st.title=String(active.title);el.chatTitle.textContent=st.title}
+    status("");
+  }).catch(function(e){handleError(e,"sessions")}).then(function(){st.busyS=false});
+}
+function feedNote(t){var b=document.createElement("div");b.className="feed-note";b.textContent=t;el.feed.appendChild(b)}
+function messageRow(m){
+  var row=document.createElement("div"),bubble=document.createElement("div"),body=document.createElement("div"),time=document.createElement("div");
+  row.className="msg "+(m.role==="user"?"user":"assistant");
+  bubble.className="bubble";
+  body.className="body";
+  if(typeof m.html==="string")body.innerHTML=m.html;
+  bubble.appendChild(body);
+  time.className="time";time.textContent=fmtTime(m.at);bubble.appendChild(time);
+  row.appendChild(bubble);
+  return row;
+}
+function scrollBottom(){
+  var f=el.feed;
+  if(!f)return;
+  var go=function(){f.scrollTop=f.scrollHeight};
+  if(window.requestAnimationFrame)window.requestAnimationFrame(go);else go();
+}
+function renderMsgs(msgs,first){
+  var f=el.feed,near=f.scrollHeight-f.scrollTop-f.clientHeight<120,frag,i,box;
+  f.textContent="";
+  if(!msgs.length){box=emptyBox("Пока нет сообщений","Напишите первым — DSH ответит здесь.");box.className="empty in-feed";f.appendChild(box)}
+  else{frag=document.createDocumentFragment();for(i=0;i<msgs.length;i++)frag.appendChild(messageRow(msgs[i]||{}));f.appendChild(frag)}
+  if(first||near)scrollBottom();
+}
+function loadMsgs(first){
+  var sid=st.sid;
+  if(!sid||st.stop||st.busyM)return;
+  st.busyM=true;
+  if(first){el.feed.textContent="";feedNote("Загрузка…")}
+  api(API_MESSAGES,{sessionId:sid}).then(function(data){
+    if(sid!==st.sid)return;
+    var session=data.session||{},msgs=Array.isArray(data.messages)?data.messages:[],sig=JSON.stringify(msgs);
+    if(session.title){st.title=String(session.title);el.chatTitle.textContent=st.title}
+    if(sig===st.mSig)return;
+    st.mSig=sig;
+    renderMsgs(msgs,first);
+  }).catch(function(e){
+    if(first){el.feed.textContent="";feedNote("Не удалось загрузить сообщения")}
+    handleError(e,"messages");
+  }).then(function(){st.busyM=false});
+}
+function openChat(id){
+  if(st.sid===id){screen("chat");return}
+  var found=null,i;
+  for(i=0;i<st.list.length;i++)if(st.list[i]&&st.list[i].id===id){found=st.list[i];break}
+  st.sid=id;
+  st.title=found&&found.title?String(found.title):"Беседа";
+  st.mSig="";
+  el.chatTitle.textContent=st.title;
+  el.feed.textContent="";
+  el.placeholder.hidden=true;
+  el.chatHead.hidden=false;
+  el.feed.hidden=false;
+  el.composer.hidden=false;
+  el.input.value="";
+  resizeInput();
+  markActive();
+  screen("chat");
+  loadMsgs(true);
+}
+function resizeInput(){
+  var t=el.input,h;
+  t.style.height="auto";
+  h=t.scrollHeight||40;
+  t.style.height=(h>120?120:h)+"px";
+}
+function sendText(){
+  var text=el.input.value.trim(),sid=st.sid;
+  if(!text||st.sending||st.stop||!sid)return;
+  st.sending=true;el.send.disabled=true;
+  api(API_SEND,{sessionId:sid,text:text}).then(function(){
+    el.input.value="";
+    resizeInput();
+    try{el.input.focus()}catch(e){}
+    loadMsgs(false);
+    scrollBottom();
+  }).catch(function(e){handleError(e,"send")}).then(function(){st.sending=false;el.send.disabled=false});
+}
+function onFeedClick(ev){
+  var t=ev.target,link=t&&t.closest?t.closest("a[href]"):null,url,a;
+  if(!link)return;
+  ev.preventDefault();
+  url=link.getAttribute("href")||"";
+  if(!/^https?:\/\//i.test(url))return;
+  a=app();
+  try{if(a&&a.openLink){a.openLink(url);return}}catch(e){}
+  window.open(url,"_blank","noopener");
+}
+function tick(){
+  if(st.stop||document.visibilityState==="hidden")return;
+  st.ticks++;
+  if(st.sid&&st.ticks%3===0)loadMsgs(false);
+  if(st.ticks%5===0)loadList(false);
+}
+function onVis(){
+  if(document.visibilityState!=="visible")return;
+  st.ticks=0;
+  if(st.stop)return;
+  loadList(false);
+  if(st.sid)loadMsgs(false);
+}
+function bind(){
+  el.refresh.addEventListener("click",function(){st.ticks=0;loadList(true);if(st.sid)loadMsgs(false)});
+  el.back.addEventListener("click",function(){screen("sessions")});
+  el.list.addEventListener("click",function(ev){
+    var row=ev.target&&ev.target.closest?ev.target.closest(".row"):null,id;
+    if(!row)return;
+    id=row.getAttribute("data-id");
+    if(id)openChat(id);
+  });
+  el.composer.addEventListener("submit",function(ev){ev.preventDefault();sendText()});
+  el.input.addEventListener("input",resizeInput);
+  el.input.addEventListener("keydown",function(ev){
+    if(ev.key==="Enter"&&!ev.shiftKey&&!ev.isComposing){ev.preventDefault();sendText()}
+  });
+  el.feed.addEventListener("click",onFeedClick);
+}
+function collect(){
+  el={status:$("status"),list:$("sessionsList"),refresh:$("refreshBtn"),placeholder:$("placeholder"),chatHead:$("chatHead"),chatTitle:$("chatTitle"),back:$("backBtn"),feed:$("feed"),composer:$("composer"),input:$("input"),send:$("sendBtn"),toast:$("toast"),fatal:$("fatal"),fatalTitle:$("fatalTitle"),fatalText:$("fatalText")};
+}
+function boot(){
+  collect();
+  bind();
+  applyTheme();
+  var a=app();
+  if(!a)return fatal("Откройте через кнопку бота в Telegram","Эта страница работает только внутри Telegram.");
+  try{if(a.ready)a.ready()}catch(e){}
+  try{if(a.expand)a.expand()}catch(e){}
+  if(!initData())return fatal("Откройте через кнопку бота в Telegram","Telegram не передал данные авторизации. Откройте Mini App кнопкой бота.");
+  try{if(a.onEvent)a.onEvent("themeChanged",applyTheme)}catch(e){}
+  screen("sessions");
+  loadList(true);
+  st.timer=setInterval(tick,1000);
+  document.addEventListener("visibilitychange",onVis);
+}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",boot);else boot();
+})();
+</script>
+</body>
+</html>

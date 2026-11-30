@@ -1,6 +1,6 @@
 {
   "name": "dsh-tg-bot",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Mirror DeepSeek Harness notifications (approval / plan review / question / turn finished) to a Telegram bot, next to the desktop toasts.",
   "license": "MIT",
   "author": "Koliy82",

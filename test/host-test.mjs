@@ -2,6 +2,7 @@
 // a fake HTTP request/response pair and a fake Telegram endpoint, then asserts
 // what would have been sent. Run with the bundled Node:
 //   node test/host-test.mjs
+import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -814,6 +815,49 @@ check("the chat gets the capped number of parts", hugeSends.length === 5, String
 check("the complete answer is attached as a file", hugeDocs.length === 1, String(hugeDocs.length));
 check("the attachment is a multipart upload", hugeDocs.length === 1 && String(hugeDocs[0].body).includes("FormData"), hugeDocs.length > 0 ? String(hugeDocs[0].body) : "");
 api.stopPolling();
+
+console.log("18. Mini App: page, signed auth, history and sending");
+const MINI_TOKEN = "123456:TEST-TOKEN";
+function miniInitData(userId) {
+  const fields = {
+    auth_date: String(Math.floor(Date.now() / 1000)),
+    query_id: "AAFtest",
+    user: JSON.stringify({ id: userId, first_name: "Tester", username: "tester" })
+  };
+  const checkString = Object.keys(fields).sort().map((key) => `${key}=${fields[key]}`).join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(MINI_TOKEN).digest();
+  const hash = createHmac("sha256", secret).update(checkString).digest("hex");
+  const params = new URLSearchParams(fields);
+  params.set("hash", hash);
+  return params.toString();
+}
+const appOff = await request("GET", "/api/telegram-notify/app");
+check("the Mini App page is off by default", appOff.status === 404, appOff.raw);
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ miniApp: true, miniAppUrl: "https://tunnel.example", miniAppUsers: "725757421" }));
+api.stopPolling();
+await tick(150);
+check("the bot menu button is set", sent.some((entry) => entry.url.endsWith("/setChatMenuButton")), sent.map((entry) => entry.url).join(","));
+const appPage = await request("GET", "/api/telegram-notify/app");
+check("the Mini App page is served", appPage.status === 200 && appPage.raw.toLowerCase().includes("<html"), appPage.raw.slice(0, 200));
+check("the page loads the Telegram WebApp script", appPage.raw.includes("telegram-web-app.js"), appPage.raw.slice(0, 200));
+const appState = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ initData: miniInitData(725757421) }));
+check("signed initData is accepted", appState.status === 200 && appState.json && appState.json.ok === true, appState.raw);
+check("the session list is returned", !!(appState.json && Array.isArray(appState.json.sessions) && appState.json.sessions.some((item) => item.id === "session-md")), JSON.stringify(appState.json && appState.json.sessions && appState.json.sessions.map((item) => item.id)));
+const appMessages = await request("POST", "/api/telegram-notify/app/api/messages", JSON.stringify({ initData: miniInitData(725757421), sessionId: "session-md" }));
+check("the formatted history is returned", !!(appMessages.status === 200 && appMessages.json && appMessages.json.messages.some((message) => message.html.includes("<b>Итог</b>"))), appMessages.raw);
+const badHash = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ initData: miniInitData(725757421).replace(/hash=[0-9a-f]+/, "hash=deadbeef") }));
+check("a broken signature is rejected", badHash.status === 401, badHash.raw);
+const wrongUser = await request("POST", "/api/telegram-notify/app/api/state", JSON.stringify({ initData: miniInitData(999999) }));
+check("another Telegram user is rejected", wrongUser.status === 401, wrongUser.raw);
+promptCalls.length = 0;
+const appSend = await request("POST", "/api/telegram-notify/app/api/send", JSON.stringify({ initData: miniInitData(725757421), sessionId: "session-md", text: "привет из Mini App" }));
+check("a Mini App message reaches the session", !!(appSend.status === 200 && appSend.json.ok === true && promptCalls.length === 1 && promptCalls[0].request.sessionId === "session-md"), appSend.raw);
+const afterAppSend = await request("POST", "/api/telegram-notify/app/api/messages", JSON.stringify({ initData: miniInitData(725757421), sessionId: "session-md" }));
+check("the sent message shows in the history", !!(afterAppSend.json && afterAppSend.json.messages.some((message) => message.role === "user" && message.html.includes("привет из Mini App"))), afterAppSend.raw);
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ miniApp: false }));
+api.stopPolling();
+const appOffAgain = await request("GET", "/api/telegram-notify/app");
+check("disabling hides the Mini App", appOffAgain.status === 404, appOffAgain.raw);
 
 rmSync(home, { recursive: true, force: true });
 console.log("");

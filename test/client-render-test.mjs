@@ -253,7 +253,7 @@ check("the view still renders after failures", !!rendered.tree);
 console.log("6. second tab: forum group settings");
 const tabNodes = findAll(rendered.tree, (node) => typeof node.props?.className === "string"
   && node.props.className.split(/\s+/).indexOf("dsh-tgn-tab") >= 0);
-check("renders two settings tabs", tabNodes.length === 2, String(tabNodes.length));
+check("renders three settings tabs", tabNodes.length === 3, String(tabNodes.length));
 check("the forum tab is named", textOf(tabNodes[1]).includes("Форум-группа"), textOf(tabNodes[1]));
 tabNodes[1].props.onClick();
 rendered = renderer.render(View);
@@ -269,6 +269,14 @@ await tick(140);
 check("the group check calls the host", calls.some((entry) => entry.url === "/api/telegram-notify/forum/check"), JSON.stringify(calls.map((c) => c.url)));
 const checkedText = textOf(renderer.render(View).tree);
 check("the check result is reported", checkedText.includes("DSH agents"), checkedText.slice(0, 320));
+
+console.log("7. third tab: Mini App settings");
+tabNodes[2].props.onClick();
+rendered = renderer.render(View);
+const appText = textOf(rendered.tree);
+check("the Mini App tab shows the toggle", appText.includes("Включить Mini App"), appText.slice(0, 260));
+check("the Mini App tab shows the HTTPS field", appText.includes("Публичный HTTPS-адрес"), appText.slice(0, 260));
+check("the Mini App tab explains the tunnel", appText.includes("туннель"), appText.slice(0, 420));
 tabNodes[0].props.onClick();
 
 console.log("");
