@@ -32,6 +32,8 @@ const knownChats = new Map([
 ]);
 let answerResult = true;
 let promptResult = { accepted: true };
+/** When set, the next HTML sendMessage is rejected as unparsable. */
+let failHtmlOnce = false;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const target = String(url);
@@ -56,6 +58,10 @@ globalThis.fetch = async (url, init) => {
       return new Response(JSON.stringify({ ok: true, result: { message_thread_id: ++threadSeq } }), { status: 200 });
     }
     if (target.endsWith("/sendMessage") && telegramReply.ok) {
+      if (failHtmlOnce && body.includes("parse_mode=HTML")) {
+        failHtmlOnce = false;
+        return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }), { status: 400 });
+      }
       return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageSeq } }), { status: 200 });
     }
     return new Response(typeof telegramReply.body === "string" ? telegramReply.body : "{}", { status: telegramReply.status });
@@ -709,6 +715,81 @@ check("bot rights are reported", !!(forumChecked.json && forumChecked.json.botAd
 check("the canonical id is saved", api.state.settings.forumChatId === "-1005852647651", String(api.state.settings.forumChatId));
 const badForumCheck = await request("POST", "/api/telegram-notify/forum/check", JSON.stringify({ chatId: "12345" }));
 check("an unknown group is reported", !!(badForumCheck.json && badForumCheck.json.ok === false), badForumCheck.raw);
+api.stopPolling();
+
+console.log("16. markdown answers become Telegram HTML");
+sent.length = 0;
+const markdownAnswer = [
+  "# Итог",
+  "",
+  "Сделал **важное** и `код`.",
+  "",
+  "```js",
+  "const x = 1 < 2 && 3 > 2;",
+  "```",
+  "",
+  "- пункт один",
+  "- пункт два",
+  "",
+  "> цитата",
+  "",
+  "[ссылка](https://example.com)",
+  "",
+  "| a | b |",
+  "| --- | --- |",
+  "| 1 | 2 |"
+].join("\n");
+handlers.get("session/event")[0]({ id: "session-md", header: { title: "Маркдаун" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-md", role: "assistant", content: [{ type: "text", text: markdownAnswer }] } }
+});
+handlers.get("session/event")[0]({ id: "session-md", header: { title: "Маркдаун" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(350);
+const mdSends = sent
+  .map((entry) => ({ entry, body: new URLSearchParams(entry.body) }))
+  .filter((item) => item.entry.url.endsWith("/sendMessage") && String(item.body.get("text")).includes("ход завершён"));
+const mdHtml = mdSends.length > 0 ? String(mdSends[0].body.get("text")) : "";
+check("formatted message uses HTML parse mode", mdSends.length > 0 && mdSends[0].body.get("parse_mode") === "HTML", JSON.stringify(mdSends.map((item) => item.body.get("parse_mode"))));
+check("the heading becomes bold", mdHtml.includes("<b>Итог</b>"), mdHtml);
+check("bold and inline code are formatted", mdHtml.includes("<b>важное</b>") && mdHtml.includes("<code>код</code>"), mdHtml);
+check("the fenced block becomes pre/code", mdHtml.includes("<pre><code class=\"language-js\">") && !mdHtml.includes("```"), mdHtml);
+check("the list becomes readable bullets", mdHtml.includes("• пункт один"), mdHtml);
+check("the quote becomes a blockquote", mdHtml.includes("<blockquote>цитата</blockquote>"), mdHtml);
+check("links survive as anchors", mdHtml.includes("<a href=\"https://example.com\">ссылка</a>"), mdHtml);
+check("the table becomes monospace", mdHtml.includes("<pre>| a | b |"), mdHtml);
+check("no raw markdown heading leaks", !mdHtml.includes("## Итог") && !mdHtml.includes("# Итог"), mdHtml);
+
+console.log("16b. Telegram rejecting HTML falls back to plain text");
+sent.length = 0;
+failHtmlOnce = true;
+handlers.get("session/event")[0]({ id: "session-md2", header: { title: "Фолбэк" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-md2", role: "assistant", content: [{ type: "text", text: "# Заголовок\n\nтекст с < и >" }] } }
+});
+handlers.get("session/event")[0]({ id: "session-md2", header: { title: "Фолбэк" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(350);
+const fallbackSends = sent.filter((entry) => entry.url.endsWith("/sendMessage"));
+check("the HTML attempt is retried as plain text", fallbackSends.length >= 2
+  && new URLSearchParams(fallbackSends[0].body).get("parse_mode") === "HTML"
+  && new URLSearchParams(fallbackSends[1].body).get("parse_mode") === null, JSON.stringify(fallbackSends.map((entry) => new URLSearchParams(entry.body).get("parse_mode"))));
+const fallbackText = fallbackSends.length >= 2 ? String(new URLSearchParams(fallbackSends[1].body).get("text")) : "";
+check("the fallback carries no tags", !fallbackText.includes("<b>") && !fallbackText.includes("<code>"), fallbackText);
+check("the fallback keeps the words", fallbackText.includes("Заголовок") && fallbackText.includes("текст с < и >"), fallbackText);
+
+console.log("16c. the formatting toggle turns HTML off");
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ formatMarkdown: false }));
+sent.length = 0;
+handlers.get("session/event")[0]({ id: "session-md3", header: { title: "Без разметки" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-md3", role: "assistant", content: [{ type: "text", text: "# Сырой заголовок\n\nпросто текст" }] } }
+});
+handlers.get("session/event")[0]({ id: "session-md3", header: { title: "Без разметки" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(300);
+const plainSend = sent
+  .map((entry) => new URLSearchParams(entry.body))
+  .find((body) => String(body.get("text")).includes("ход завершён"));
+check("the toggle keeps messages plain", !!plainSend && plainSend.get("parse_mode") === null, String(plainSend && plainSend.get("parse_mode")));
+check("the raw markdown stays as written", !!plainSend && String(plainSend.get("text")).includes("# Сырой заголовок"), String(plainSend && plainSend.get("text")));
 api.stopPolling();
 
 rmSync(home, { recursive: true, force: true });
