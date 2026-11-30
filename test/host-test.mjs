@@ -57,6 +57,9 @@ globalThis.fetch = async (url, init) => {
     if (target.endsWith("/createForumTopic")) {
       return new Response(JSON.stringify({ ok: true, result: { message_thread_id: ++threadSeq } }), { status: 200 });
     }
+    if (target.endsWith("/sendDocument")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: ++messageSeq } }), { status: 200 });
+    }
     if (target.endsWith("/sendMessage") && telegramReply.ok) {
       if (failHtmlOnce && body.includes("parse_mode=HTML")) {
         failHtmlOnce = false;
@@ -790,6 +793,26 @@ const plainSend = sent
   .find((body) => String(body.get("text")).includes("ход завершён"));
 check("the toggle keeps messages plain", !!plainSend && plainSend.get("parse_mode") === null, String(plainSend && plainSend.get("parse_mode")));
 check("the raw markdown stays as written", !!plainSend && String(plainSend.get("text")).includes("# Сырой заголовок"), String(plainSend && plainSend.get("text")));
+api.stopPolling();
+
+console.log("17. an answer too long for the chat is attached as a markdown file");
+await request("POST", "/api/telegram-notify/config", JSON.stringify({ formatMarkdown: true }));
+api.stopPolling();
+await tick(80);
+sent.length = 0;
+const bigParagraph = "Длинный абзац ответа агента, который должен занимать почти всё сообщение. ".repeat(45);
+const hugeAnswer = Array.from({ length: 7 }, (_, index) => `## Часть ${index + 1}\n\n${bigParagraph}`).join("\n\n");
+handlers.get("session/event")[0]({ id: "session-huge", header: { title: "Огромный ответ" } }, {
+  type: "assistant/message",
+  data: { message: { id: "m-huge", role: "assistant", content: [{ type: "text", text: hugeAnswer }] } }
+});
+handlers.get("session/event")[0]({ id: "session-huge", header: { title: "Огромный ответ" } }, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+await tick(700);
+const hugeSends = sent.filter((entry) => entry.url.endsWith("/sendMessage"));
+const hugeDocs = sent.filter((entry) => entry.url.endsWith("/sendDocument"));
+check("the chat gets the capped number of parts", hugeSends.length === 5, String(hugeSends.length));
+check("the complete answer is attached as a file", hugeDocs.length === 1, String(hugeDocs.length));
+check("the attachment is a multipart upload", hugeDocs.length === 1 && String(hugeDocs[0].body).includes("FormData"), hugeDocs.length > 0 ? String(hugeDocs[0].body) : "");
 api.stopPolling();
 
 rmSync(home, { recursive: true, force: true });
