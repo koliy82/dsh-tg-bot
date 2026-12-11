@@ -1,0 +1,7 @@
+tunnel: 4238ce0a-c020-415f-9ac3-f5a4cee2561b
+credentials-file: C:\Users\rutop\.cloudflared\4238ce0a-c020-415f-9ac3-f5a4cee2561b.json
+
+ingress:
+  - hostname: promote-sale-cultures-grow.trycloudflare.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404

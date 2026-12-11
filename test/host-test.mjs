@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createTunnelManager } from "../lib/tunnel.js";
 
 const here = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const home = mkdtempSync(join(tmpdir(), "tg-notify-test-"));
@@ -897,6 +898,48 @@ const throttled = await request("POST", "/api/telegram-notify/app/api/login", JS
 check("repeated failures are throttled", throttled.status === 429, throttled.raw);
 await request("POST", "/api/telegram-notify/config", JSON.stringify({ miniApp: false }));
 api.stopPolling();
+
+console.log("20. auto tunnel manager");
+class FakeChild extends EventEmitter {
+  constructor() {
+    super();
+    this.stdout = new EventEmitter();
+    this.stderr = new EventEmitter();
+    this.killed = false;
+  }
+  kill() {
+    this.killed = true;
+    this.emit("exit", 0, null);
+  }
+}
+const spawned = [];
+const tunnelUrls = [];
+const tunnelManager = createTunnelManager({
+  spawnImpl: (binary, args, options) => {
+    const child = new FakeChild();
+    spawned.push({ binary, args, options, child });
+    return child;
+  },
+  log: () => {},
+  onUrl: (url) => tunnelUrls.push(url)
+});
+tunnelManager.start("C:\\tools\\cloudflared.exe", "http://127.0.0.1:8787");
+check("the tunnel spawns cloudflared", spawned.length === 1, String(spawned.length));
+check("cloudflared gets the loopback target", !!(spawned[0] && spawned[0].args.includes("http://127.0.0.1:8787")), JSON.stringify(spawned[0] && spawned[0].args));
+check("the binary is the configured one", !!(spawned[0] && spawned[0].binary === "C:\\tools\\cloudflared.exe"), String(spawned[0] && spawned[0].binary));
+spawned[0].child.stderr.emit("data", "INF |  https://abc-def-ghi.trycloudflare.com  |\n");
+check("the public url is extracted from the log", tunnelUrls[0] === "https://abc-def-ghi.trycloudflare.com", JSON.stringify(tunnelUrls));
+check("the manager reports a running tunnel", tunnelManager.state().running === true && tunnelManager.state().url === "https://abc-def-ghi.trycloudflare.com", JSON.stringify(tunnelManager.state()));
+spawned[0].child.stderr.emit("data", "INF |  https://abc-def-ghi.trycloudflare.com  |\n");
+check("the same url is published once", tunnelUrls.length === 1, String(tunnelUrls.length));
+tunnelManager.start("C:\\tools\\cloudflared.exe", "http://127.0.0.1:8787");
+check("the same target does not spawn a second process", spawned.length === 1, String(spawned.length));
+spawned[0].child.emit("exit", 1, null);
+check("an exit clears the running state", tunnelManager.state().running === false, JSON.stringify(tunnelManager.state()));
+tunnelManager.start("C:\\tools\\cloudflared.exe", "http://127.0.0.1:8787");
+check("a restart spawns a fresh process", spawned.length === 2, String(spawned.length));
+tunnelManager.stop();
+check("stop kills the child", spawned[spawned.length - 1].child.killed === true, String(spawned[spawned.length - 1].child.killed));
 
 rmSync(home, { recursive: true, force: true });
 console.log("");
